@@ -1,6 +1,6 @@
 # Project-level configuration.
 cmake_minimum_required(VERSION 3.10)
-project(runner LANGUAGES CXX)
+project(runner LANGUAGES C CXX)
 
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
@@ -53,6 +53,22 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 # System-level dependencies.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
+pkg_check_modules(IDLE REQUIRED IMPORTED_TARGET x11 xscrnsaver wayland-client)
+pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+find_program(WAYLAND_SCANNER wayland-scanner)
+set(IDLE_PROTOCOL "${WAYLAND_PROTOCOLS_DIR}/staging/ext-idle-notify/ext-idle-notify-v1.xml")
+if(NOT WAYLAND_SCANNER OR NOT EXISTS "${IDLE_PROTOCOL}")
+  message(FATAL_ERROR "Install wayland-scanner and wayland-protocols with ext-idle-notify-v1")
+endif()
+set(IDLE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/ext-idle-notify-client.h")
+set(IDLE_CODE "${CMAKE_CURRENT_BINARY_DIR}/ext-idle-notify-code.c")
+add_custom_command(
+  OUTPUT "${IDLE_HEADER}" "${IDLE_CODE}"
+  COMMAND "${WAYLAND_SCANNER}" client-header "${IDLE_PROTOCOL}" "${IDLE_HEADER}"
+  COMMAND "${WAYLAND_SCANNER}" private-code "${IDLE_PROTOCOL}" "${IDLE_CODE}"
+  DEPENDS "${IDLE_PROTOCOL}"
+  VERBATIM
+)
 
 add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 
@@ -62,6 +78,9 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME}
   "main.cc"
+  "idle_monitor.cc"
+  "${IDLE_HEADER}"
+  "${IDLE_CODE}"
   "my_application.cc"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
 )
@@ -72,7 +91,8 @@ apply_standard_settings(${BINARY_NAME})
 
 # Add dependency libraries. Add any application-specific dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
-target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
+target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK PkgConfig::IDLE)
+target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)

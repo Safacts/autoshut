@@ -1,0 +1,136 @@
+name: AutoShut releases
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build windows --release --no-pub
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $compiler autoshut.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-test installation and launch
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'AutoShut'
+          $installer = Start-Process (Resolve-Path 'Output/AutoShutInstaller.exe') `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"") -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Installer exited with code $($installer.ExitCode)" }
+          $process = Start-Process "$installDir/autoshut.exe" -WorkingDirectory $installDir -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+              $process.Refresh()
+              if ($process.HasExited) { throw "AutoShut exited with code $($process.ExitCode)" }
+              if ($process.MainWindowHandle -ne 0) { break }
+              Start-Sleep -Seconds 1
+            }
+            if ($process.MainWindowHandle -eq 0) { throw 'AutoShut did not open a window' }
+          } finally {
+            if (!$process.HasExited) { Stop-Process -Id $process.Id }
+          }
+          $uninstaller = Start-Process "$installDir/unins000.exe" `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          if ($uninstaller.ExitCode -ne 0) { throw "Uninstaller exited with code $($uninstaller.ExitCode)" }
+          if (Test-Path "$installDir/autoshut.exe") { throw 'AutoShut was not uninstalled' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoShutInstaller-windows-x64
+          path: Output/AutoShutInstaller.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libxss-dev libwayland-dev libwayland-bin wayland-protocols xvfb
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build linux --release --no-pub
+      - name: Smoke-test and package the Linux bundle
+        run: |
+          bundle=build/linux/x64/release/bundle
+          status=0
+          timeout 8s xvfb-run -a "$bundle/autoshut" || status=$?
+          test "$status" = 124
+          tar -C "$(dirname "$bundle")" -czf AutoShut-linux-x64.tar.gz "$(basename "$bundle")"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoShut-linux-x64
+          path: AutoShut-linux-x64.tar.gz
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter test
+      - run: flutter build macos --release --no-pub
+      - name: Verify and package the app bundle
+        run: |
+          app=build/macos/Build/Products/Release/AutoShut.app
+          test -x "$app/Contents/MacOS/AutoShut"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" AutoShut-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoShut-macos
+          path: AutoShut-macos.zip
+          if-no-files-found: error
+
+  android-controller:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+      - run: sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter test
+      - run: flutter build apk --release --no-pub
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoShut-Android-controller-preview
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error

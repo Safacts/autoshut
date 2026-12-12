@@ -24,6 +24,10 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AutoShut finds and communicates with your paired Android controller on the local network.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>AutoShut requests a system shutdown when you enable idle monitoring and the countdown finishes.</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>

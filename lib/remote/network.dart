@@ -1,0 +1,266 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cryptography/cryptography.dart';
+
+import 'models.dart';
+
+const _probe = 'autoshut-discover-v1';
+const _maxBody = 4096;
+const _timeout = Duration(seconds: 4);
+final _cipher = AesGcm.with256bits();
+
+String localDeviceName() => Platform.localHostname;
+
+Future<List<String>> localAddresses() async {
+  final interfaces = await NetworkInterface.list(
+    type: InternetAddressType.IPv4,
+  );
+  return <String>{
+    for (final interface in interfaces)
+      for (final address in interface.addresses)
+        if (isLanAddress(address.address)) address.address,
+  }.take(16).toList();
+}
+
+Future<RemoteHost> openRemoteHost(
+  RemoteInvite invite,
+  RemoteHandler handler, {
+  int udpPort = discoveryPort,
+  int httpPort = controlPort,
+}) async {
+  final server = await HttpServer.bind(InternetAddress.anyIPv4, httpPort);
+  try {
+    final discovery = await RawDatagramSocket.bind(
+      InternetAddress.anyIPv4,
+      udpPort,
+    );
+    return _LanHost(invite, handler, server, discovery);
+  } catch (_) {
+    await server.close(force: true);
+    rethrow;
+  }
+}
+
+Future<Map<String, String>> discoverHosts({
+  String broadcast = '255.255.255.255',
+  int udpPort = discoveryPort,
+}) async {
+  final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+  final found = <String, String>{};
+  socket.broadcastEnabled = true;
+  final subscription = socket.listen((event) {
+    if (event != RawSocketEvent.read) return;
+    final packet = socket.receive();
+    if (packet == null || packet.port != udpPort || packet.data.length != 24) {
+      return;
+    }
+    final id = ascii.decode(packet.data, allowInvalid: true);
+    if (RegExp(r'^[A-Za-z0-9_-]{22}==$').hasMatch(id) && found.length < 256) {
+      found[id] = packet.address.address;
+    }
+  });
+  try {
+    socket.send(ascii.encode(_probe), InternetAddress(broadcast), udpPort);
+    await Future<void>.delayed(const Duration(milliseconds: 650));
+    return found;
+  } finally {
+    await subscription.cancel();
+    socket.close();
+  }
+}
+
+class _LanHost implements RemoteHost {
+  _LanHost(this.invite, this._handler, this._server, this._discovery) {
+    _server.idleTimeout = const Duration(seconds: 5);
+    _server.listen(_receive);
+    _discovery.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final packet = _discovery.receive();
+      if (packet == null ||
+          !isLanAddress(packet.address.address) ||
+          packet.data.length != _probe.length) {
+        return;
+      }
+      if (ascii.decode(packet.data, allowInvalid: true) == _probe) {
+        _discovery.send(ascii.encode(invite.id), packet.address, packet.port);
+      }
+    });
+  }
+
+  @override
+  final RemoteInvite invite;
+  final RemoteHandler _handler;
+  final HttpServer _server;
+  final RawDatagramSocket _discovery;
+  final _challenges = <String, int>{};
+  final _clock = Stopwatch()..start();
+  bool _closed = false;
+
+  Future<void> _receive(HttpRequest request) async {
+    final response = request.response;
+    response.headers.contentType = ContentType.text;
+    try {
+      final path = request.uri.pathSegments;
+      if (_closed ||
+          !isLanAddress(request.connectionInfo?.remoteAddress.address ?? '') ||
+          path.length != 2 ||
+          path.first != invite.id) {
+        response.statusCode = HttpStatus.notFound;
+        return;
+      }
+      if (path.last == 'challenge' && request.method == 'GET') {
+        final now = _clock.elapsedMilliseconds;
+        _challenges.removeWhere((_, expires) => expires < now);
+        if (_challenges.length >= 256) {
+          response.statusCode = HttpStatus.tooManyRequests;
+          return;
+        }
+        final challenge = randomToken(24);
+        _challenges[challenge] = now + 12000;
+        response.write(challenge);
+        return;
+      }
+      if (request.method != 'POST' ||
+          request.contentLength < 1 ||
+          request.contentLength > _maxBody) {
+        response.statusCode = HttpStatus.badRequest;
+        return;
+      }
+      final challenge = path.last;
+      final expires = _challenges[challenge];
+      if (expires == null || expires < _clock.elapsedMilliseconds) {
+        response.statusCode = HttpStatus.unauthorized;
+        return;
+      }
+      final raw = await _read(request);
+      final command = await _open(invite, challenge, 'request', raw);
+      final operation = RemoteCommand.values.byName(
+        command['command'] as String,
+      );
+      // Consume only after authentication. No await between consuming and dispatch.
+      if (_closed ||
+          (_challenges.remove(challenge) ?? -1) < _clock.elapsedMilliseconds) {
+        response.statusCode = HttpStatus.unauthorized;
+        return;
+      }
+      final result = await _handler(operation);
+      response.write(await _seal(invite, challenge, 'response', result));
+    } catch (_) {
+      response.statusCode = HttpStatus.badRequest;
+    } finally {
+      try {
+        await response.close();
+      } catch (_) {
+        // A controller may have disconnected while the reply was in flight.
+      }
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    _closed = true;
+    _challenges.clear();
+    _discovery.close();
+    await _server.close(force: true);
+  }
+}
+
+Future<Map<String, Object?>> sendCommand(
+  RemoteInvite invite,
+  String address,
+  RemoteCommand command, {
+  int httpPort = controlPort,
+}) async {
+  if (!isLanAddress(address)) {
+    throw const FormatException('Expected a private IPv4 address.');
+  }
+  final client = HttpClient()
+    ..connectionTimeout = _timeout
+    ..findProxy = (_) => 'DIRECT';
+  try {
+    Future<HttpClientRequest> request(String method, String endpoint) => client
+        .openUrl(
+          method,
+          Uri(
+            scheme: 'http',
+            host: address,
+            port: httpPort,
+            pathSegments: [invite.id, endpoint],
+          ),
+        )
+        .timeout(_timeout);
+    Future<String> finish(HttpClientRequest outgoing) async {
+      final incoming = await outgoing.close().timeout(_timeout);
+      if (incoming.statusCode != HttpStatus.ok) {
+        throw const FormatException('Device rejected the command.');
+      }
+      return _read(incoming);
+    }
+
+    final challenge = await finish(await request('GET', 'challenge'));
+    if (base64Url.decode(challenge).length != 24) {
+      throw const FormatException('Invalid device challenge.');
+    }
+    final body = await _seal(invite, challenge, 'request', {
+      'command': command.name,
+    });
+    final outgoing = await request('POST', challenge);
+    outgoing.contentLength = body.length;
+    outgoing.write(body);
+    return await _open(invite, challenge, 'response', await finish(outgoing));
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Future<String> _read(Stream<List<int>> stream) async {
+  final bytes = <int>[];
+  await stream
+      .timeout(_timeout)
+      .forEach((chunk) {
+        if (bytes.length + chunk.length > _maxBody) {
+          throw const FormatException('LAN message exceeded its limit.');
+        }
+        bytes.addAll(chunk);
+      })
+      .timeout(_timeout);
+  return ascii.decode(bytes);
+}
+
+List<int> _context(RemoteInvite invite, String challenge, String direction) =>
+    ascii.encode('autoshut/1/${invite.id}/$challenge/$direction');
+
+Future<String> _seal(
+  RemoteInvite invite,
+  String challenge,
+  String direction,
+  Map<String, Object?> value,
+) async {
+  final box = await _cipher.encrypt(
+    utf8.encode(jsonEncode(value)),
+    secretKey: SecretKey(base64Url.decode(invite.key)),
+    aad: _context(invite, challenge, direction),
+  );
+  return base64UrlEncode(box.concatenation());
+}
+
+Future<Map<String, Object?>> _open(
+  RemoteInvite invite,
+  String challenge,
+  String direction,
+  String encoded,
+) async {
+  final box = SecretBox.fromConcatenation(
+    base64Url.decode(encoded),
+    nonceLength: _cipher.nonceLength,
+    macLength: _cipher.macAlgorithm.macLength,
+  );
+  final plain = await _cipher.decrypt(
+    box,
+    secretKey: SecretKey(base64Url.decode(invite.key)),
+    aad: _context(invite, challenge, direction),
+  );
+  return (jsonDecode(utf8.decode(plain)) as Map).cast<String, Object?>();
+}

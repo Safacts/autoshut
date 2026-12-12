@@ -1,12 +1,11 @@
 {
-    "name": "autoshut",
-    "short_name": "autoshut",
+    "name": "AutoShut",
+    "short_name": "AutoShut",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "background_color": "#F3F4F7",
+    "theme_color": "#F3F4F7",
+    "description": "AutoShut inactivity monitor preview.",
     "prefer_related_applications": false,
     "icons": [
         {

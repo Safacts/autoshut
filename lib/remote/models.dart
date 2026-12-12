@@ -1,0 +1,72 @@
+import 'dart:convert';
+import 'dart:math';
+
+const discoveryPort = 44719;
+const controlPort = 44720;
+
+String randomToken(int bytes) {
+  final random = Random.secure();
+  return base64UrlEncode(List.generate(bytes, (_) => random.nextInt(256)));
+}
+
+class RemoteInvite {
+  const RemoteInvite(this.id, this.name, this.key, this.addresses);
+
+  final String id;
+  final String name;
+  final String key;
+  final List<String> addresses;
+
+  factory RemoteInvite.parse(String text) {
+    final uri = Uri.parse(text.trim());
+    final fields = uri.queryParameters;
+    final id = fields['id'] ?? '';
+    final name = fields['name'] ?? '';
+    final key = fields['key'] ?? '';
+    final addresses = uri.queryParametersAll['ip'] ?? [];
+    if (uri.scheme != 'autoshut' ||
+        uri.host != 'pair' ||
+        base64Url.decode(id).length != 16 ||
+        base64Url.decode(key).length != 32 ||
+        name.isEmpty ||
+        name.length > 80 ||
+        addresses.length > 16 ||
+        addresses.any((address) => !isLanAddress(address))) {
+      throw const FormatException('Invalid AutoShut invitation.');
+    }
+    return RemoteInvite(id, name, key, addresses);
+  }
+
+  @override
+  String toString() => Uri(
+    scheme: 'autoshut',
+    host: 'pair',
+    queryParameters: {'id': id, 'name': name, 'key': key, 'ip': addresses},
+  ).toString();
+}
+
+bool isLanAddress(String address) {
+  final parts = address.split('.');
+  if (parts.length != 4 ||
+      !parts.every(
+        (part) => RegExp(r'^\d{1,3}$').hasMatch(part) && int.parse(part) < 256,
+      )) {
+    return false;
+  }
+  final first = int.parse(parts[0]);
+  final second = int.parse(parts[1]);
+  return first == 10 ||
+      first == 127 ||
+      (first == 192 && second == 168) ||
+      (first == 172 && second >= 16 && second <= 31) ||
+      (first == 169 && second == 254);
+}
+
+enum RemoteCommand { status, start, stop, shutdown }
+
+typedef RemoteHandler = Future<Map<String, Object?>> Function(RemoteCommand);
+
+abstract class RemoteHost {
+  RemoteInvite get invite;
+  Future<void> close();
+}

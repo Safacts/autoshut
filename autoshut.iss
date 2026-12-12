@@ -1,19 +1,27 @@
+#ifndef AppVersion
+  #define AppVersion "1.2.0"
+#endif
+
 [Setup]
 AppName=AutoShut
-AppVersion=1.0
-DefaultDirName={commonpf}\AutoShut
+AppVersion={#AppVersion}
+DefaultDirName={autopf}\AutoShut
 DefaultGroupName=AutoShut
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+OutputDir=Output
 OutputBaseFilename=AutoShutInstaller
 Compression=lzma
 SolidCompression=yes
+CloseApplications=yes
 
 [Files]
-Source: "C:\autoshut\git\autoshut\build\windows\x64\runner\Release\autoshut.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\autoshut\git\autoshut\build\windows\x64\runner\Release\flutter_windows.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\autoshut\git\autoshut\build\windows\x64\runner\Release\data\icudtl.dat"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\autoshut\git\autoshut\build\windows\x64\runner\Release\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs
-;Source: "C:\autoshut\git\autoshut\build\windows\x64\runner\Release\plugins\*"; DestDir: "{app}\plugins"; Flags: ignoreversion recursesubdirs
-Source: "C:\autoshut\git\autoshut\dist\idle_server.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Excludes: "*.pdb,*.lib,*.exp"; Flags: ignoreversion recursesubdirs
+
+[InstallDelete]
+Type: files; Name: "{app}\idle_server.exe"
+Type: files; Name: "{app}\icudtl.dat"
 
 [Icons]
 Name: "{group}\AutoShut"; Filename: "{app}\autoshut.exe"
