@@ -82,7 +82,16 @@ enum RemoteCommand { status, start, stop, shutdown }
 
 typedef RemoteHandler = Future<Map<String, Object?>> Function(RemoteCommand);
 
+class RemoteCredential {
+  const RemoteCredential(this.label, this.invite);
+  final String label;
+  final RemoteInvite invite;
+}
+
 abstract class RemoteHost {
   RemoteInvite get invite;
+  List<RemoteCredential> get credentials;
+  RemoteCredential addCredential(String label);
+  bool revokeCredential(String id);
   Future<void> close();
 }

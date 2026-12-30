@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'remote/controller.dart';
 import 'remote/host_dialog.dart';
 import 'remote/remote.dart';
+import 'schedule.dart';
 
 void main() => runApp(const AutoShutApp());
 
@@ -17,6 +18,7 @@ const _demo = kIsWeb && bool.fromEnvironment('AUTOSHUT_DEMO');
 const _warning = Duration(seconds: 5);
 const _remoteWarning = Duration(seconds: 10);
 const _remoteCredential = 'remote_host_v1';
+const _schedulePreference = 'shutdown_schedule_v1';
 
 class AutoShutApp extends StatelessWidget {
   const AutoShutApp({super.key});
@@ -102,7 +104,13 @@ ThemeData _utilityTheme(Brightness brightness) {
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, this.createStopwatch = Stopwatch.new});
+  const HomePage({
+    super.key,
+    this.createStopwatch = Stopwatch.new,
+    this.now = DateTime.now,
+  });
+
+  final DateTime Function() now;
 
   final Stopwatch Function() createStopwatch;
 
@@ -124,6 +132,13 @@ class _HomePageState extends State<HomePage> {
   int _session = 0;
   bool _armed = false;
   bool _remoteCountdown = false;
+  bool _remoteArmed = false;
+  ScheduleRule? _schedule;
+  DateTime? _scheduledAt;
+  DateTime? _armedWallTime;
+  Duration? _armedWallOffset;
+  Duration? _scheduleWarningAt;
+  bool get _scheduled => _scheduledAt != null;
   bool _settingsOpen = false;
   bool _remoteDialogOpen = false;
 
@@ -163,10 +178,14 @@ class _HomePageState extends State<HomePage> {
     try {
       final preferences = await SharedPreferences.getInstance();
       final saved = preferences.get('idle_limit');
+      final schedule = preferences.get(_schedulePreference);
       if (!mounted) return;
       setState(() {
         _preferences = preferences;
         _limit = saved is int && saved >= 1 && saved <= 3599 ? saved : 30;
+        _schedule = _demo
+            ? null
+            : ScheduleRule.decode(schedule is String ? schedule : null);
         _message = null;
       });
     } catch (_) {
@@ -180,6 +199,7 @@ class _HomePageState extends State<HomePage> {
     bool remoteCountdown = false,
     RemoteHost? source,
   }) async {
+    if (_armed || _preparing || _settingsOpen || _remoteDialogOpen) return;
     final session = ++_session;
     if (!_demo && defaultTargetPlatform == TargetPlatform.macOS) {
       setState(() {
@@ -204,13 +224,30 @@ class _HomePageState extends State<HomePage> {
         return;
       }
     }
+    final now = widget.now();
+    final selectedSchedule = source == null && !remoteCountdown
+        ? _schedule
+        : null;
+    final scheduledAt = selectedSchedule?.nextAfter(now);
+    if (selectedSchedule != null && scheduledAt == null) {
+      setState(() {
+        _preparing = false;
+        _message = 'Choose a future, unambiguous local schedule time.';
+      });
+      return;
+    }
     _armedTime
       ..reset()
       ..start();
     setState(() {
       _preparing = false;
       _armed = true;
+      _scheduledAt = scheduledAt;
+      _armedWallTime = now;
+      _armedWallOffset = now.timeZoneOffset;
+      _scheduleWarningAt = null;
       _remoteCountdown = remoteCountdown;
+      _remoteArmed = source != null;
       _remainingSeconds = remoteCountdown ? _remoteWarning.inSeconds : null;
       _idleSeconds = 0;
       _message = null;
@@ -225,6 +262,11 @@ class _HomePageState extends State<HomePage> {
     setState(() {
       _armed = false;
       _remoteCountdown = false;
+      _remoteArmed = false;
+      _scheduledAt = null;
+      _armedWallTime = null;
+      _armedWallOffset = null;
+      _scheduleWarningAt = null;
       _idleSeconds = 0;
       _requestingShutdown = false;
       _previousPoll = null;
@@ -269,6 +311,27 @@ class _HomePageState extends State<HomePage> {
         _stop(message: 'Remote shutdown cancelled.');
         return;
       }
+      if (_scheduled) {
+        final now = widget.now();
+        final wallElapsed = now.difference(_armedWallTime!);
+        final changedClock =
+            (wallElapsed - elapsed).abs() > const Duration(seconds: 2) ||
+            now.timeZoneOffset != _armedWallOffset;
+        if (interrupted || changedClock) {
+          _stop(
+            message:
+                'Scheduled shutdown cancelled: monitoring or local clock changed.',
+          );
+          return;
+        }
+        if (_scheduleWarningAt != null &&
+            (activityResumed ||
+                idleMilliseconds + 300 <
+                    (elapsed - _scheduleWarningAt!).inMilliseconds)) {
+          _stop(message: 'Scheduled shutdown cancelled by local activity.');
+          return;
+        }
+      }
       final previousShutdownAt = _shutdownAt;
       if (activityResumed || interrupted) _shutdownAt = null;
       _previousPoll = elapsed;
@@ -280,7 +343,12 @@ class _HomePageState extends State<HomePage> {
           : limit > warning
           ? limit - warning
           : limit;
-      if (idle < warningThreshold || activityResumed) {
+      if (_scheduled) {
+        if (!widget.now().isBefore(_scheduledAt!)) {
+          _scheduleWarningAt ??= elapsed;
+          _shutdownAt ??= elapsed + _remoteWarning;
+        }
+      } else if (idle < warningThreshold || activityResumed) {
         _shutdownAt = null;
       } else {
         _shutdownAt ??= elapsed + warning;
@@ -316,7 +384,7 @@ class _HomePageState extends State<HomePage> {
           ? null
           : Duration(
               milliseconds: math.max(
-                untilLimit.inMilliseconds,
+                _scheduled ? 0 : untilLimit.inMilliseconds,
                 (shutdownAt - elapsed).inMilliseconds,
               ),
             );
@@ -344,8 +412,12 @@ class _HomePageState extends State<HomePage> {
           );
           return;
         }
-        if (_remoteCountdown) {
-          _stop(message: 'Remote shutdown cancelled.');
+        if (_remoteCountdown || _scheduled) {
+          _stop(
+            message: _scheduled
+                ? 'Scheduled shutdown cancelled.'
+                : 'Remote shutdown cancelled.',
+          );
           return;
         }
         setState(() {
@@ -382,25 +454,78 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _configureSchedule() async {
+    if (_armed || _preparing || _settingsOpen) return;
+    _settingsOpen = true;
+    try {
+      final result = await showDialog<ScheduleRule?>(
+        context: context,
+        builder: (_) => _ScheduleDialog(now: widget.now, initial: _schedule),
+      );
+      if (mounted && result != null) {
+        if (await _preferences!.setString(
+          _schedulePreference,
+          result.encode(),
+        )) {
+          if (mounted) {
+            setState(() {
+              _schedule = result;
+              _message = null;
+            });
+          }
+        } else if (mounted) {
+          setState(() => _message = 'Could not save schedule.');
+        }
+      }
+    } catch (_) {
+      if (mounted) setState(() => _message = 'Could not save schedule.');
+    } finally {
+      _settingsOpen = false;
+    }
+  }
+
+  Future<void> _clearSchedule() async {
+    if (_armed || _preparing || _settingsOpen) return;
+    _settingsOpen = true;
+    try {
+      final removed = await _preferences!.remove(_schedulePreference);
+      if (mounted) {
+        setState(() {
+          if (removed) _schedule = null;
+          _message = removed ? null : 'Could not clear schedule.';
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _message = 'Could not clear schedule.');
+    } finally {
+      _settingsOpen = false;
+    }
+  }
+
   Future<RemoteHost> _enableRemote() async {
     final prefs = _preferences!;
-    final previous = prefs.getString(_remoteCredential);
+    // Retire the legacy shared, persisted host key. A new LAN session
+    // needs local, individually approved invitations and starts with none.
+    if (prefs.containsKey(_remoteCredential) &&
+        !await prefs.remove(_remoteCredential)) {
+      throw StateError('Could not retire the legacy pairing credential.');
+    }
     final addresses = await localAddresses();
     final rawName = localDeviceName().trim();
     final name = rawName.isEmpty
         ? 'AutoShut'
         : rawName.substring(0, math.min(80, rawName.length));
-    final saved = previous == null ? null : RemoteInvite.parse(previous);
     final invite = RemoteInvite(
-      saved?.id ?? randomToken(16),
+      randomToken(16),
       name,
-      saved?.key ?? randomToken(32),
+      randomToken(32),
       addresses,
     );
-    if (!await prefs.setString(_remoteCredential, invite.toString())) {
-      throw StateError('Could not store pairing credentials.');
-    }
-    final host = await openRemoteHost(invite, _handleRemote);
+    final host = await openRemoteHost(
+      invite,
+      _handleRemote,
+      initialCredential: false,
+    );
     if (!mounted) {
       await host.close();
       throw StateError('AutoShut closed.');
@@ -409,10 +534,19 @@ class _HomePageState extends State<HomePage> {
     return host;
   }
 
+  void _revokeCredential(String id) {
+    if (_remoteHost?.revokeCredential(id) != true) return;
+    // Conservatively cancel any pending remote power action. No revoked
+    // invitation may leave an already-accepted shutdown countdown armed.
+    if (_remoteArmed && !_requestingShutdown) {
+      _stop(message: 'Remote monitoring stopped: a controller was revoked.');
+    }
+  }
+
   Future<void> _disableRemote() async {
     final host = _remoteHost;
     setState(() => _remoteHost = null);
-    if (_remoteCountdown && !_requestingShutdown) {
+    if (_remoteArmed && !_requestingShutdown) {
       _stop(message: 'Remote shutdown cancelled.');
     }
     await host?.close();
@@ -459,6 +593,7 @@ class _HomePageState extends State<HomePage> {
       'armed': _armed,
       'busy': _handlingLocalInput,
       'idle': _idleSeconds,
+      'scheduled': _scheduled,
       'remaining': _remainingSeconds,
       if (error != null) 'error': error,
     };
@@ -474,6 +609,7 @@ class _HomePageState extends State<HomePage> {
           enable: _enableRemote,
           disable: _disableRemote,
           reset: _resetRemote,
+          revoke: _revokeCredential,
         ),
       );
     } finally {
@@ -569,7 +705,9 @@ class _HomePageState extends State<HomePage> {
               ),
               if (!_demo && hasPreferences)
                 TextButton.icon(
-                  onPressed: _remainingSeconds == null ? _showRemote : null,
+                  onPressed: _remainingSeconds == null && !_preparing
+                      ? _showRemote
+                      : null,
                   icon: Icon(
                     _remoteHost == null ? Icons.link_off : Icons.link,
                     size: 16,
@@ -593,7 +731,9 @@ class _HomePageState extends State<HomePage> {
         else if (hasPreferences) ...[
           _buildReadout(context),
           const Divider(),
-          _buildIdleLimit(context),
+          if (_schedule == null || _armed && !_scheduled)
+            _buildIdleLimit(context),
+          if (!_demo) _buildSchedule(context),
         ],
         if (_message case final message?) ...[
           const Divider(),
@@ -630,10 +770,12 @@ class _HomePageState extends State<HomePage> {
                     )
                   else
                     FilledButton(
-                      onPressed: _preparing ? null : _start,
+                      onPressed: _preparing || _settingsOpen ? null : _start,
                       child: Text(
                         _preparing
                             ? 'Checking permissions…'
+                            : _schedule != null
+                            ? 'Arm schedule'
                             : 'Start monitoring',
                       ),
                     )
@@ -658,18 +800,28 @@ class _HomePageState extends State<HomePage> {
     final seconds = remaining ?? _idleSeconds;
     final minutesText = (seconds ~/ 60).toString().padLeft(2, '0');
     final secondsText = (seconds % 60).toString().padLeft(2, '0');
-    final label = countingDown ? 'Shutting down in' : 'Idle time';
+    final label = countingDown
+        ? 'Shutting down in'
+        : _scheduled
+        ? 'Scheduled shutdown'
+        : 'Idle time';
     final color = countingDown ? colors.tertiary : colors.onSurface;
     final status = _requestingShutdown
         ? 'Requesting shutdown…'
         : countingDown
         ? 'Move the mouse or press a key to cancel.'
+        : _scheduled
+        ? 'Armed for ${_scheduledAt!.toLocal().toString().substring(0, 16)}'
         : _armed
         ? 'Monitoring is active'
         : 'Monitoring is off';
     final progress = countingDown
-        ? (remaining / (_remoteCountdown ? _remoteWarning : _warning).inSeconds)
+        ? (remaining /
+                  (_remoteCountdown || _scheduled ? _remoteWarning : _warning)
+                      .inSeconds)
               .clamp(0.0, 1.0)
+        : _scheduled
+        ? 0.0
         : (_idleSeconds / _limit).clamp(0.0, 1.0);
 
     return ColoredBox(
@@ -682,6 +834,8 @@ class _HomePageState extends State<HomePage> {
             Semantics(
               label: countingDown
                   ? 'Shutting down in $seconds seconds'
+                  : _scheduled
+                  ? 'Scheduled shutdown at ${_scheduledAt!.toLocal()}'
                   : 'Idle time, $seconds seconds',
               liveRegion: countingDown,
               excludeSemantics: true,
@@ -697,7 +851,9 @@ class _HomePageState extends State<HomePage> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '$minutesText:$secondsText',
+                    _scheduled && !countingDown
+                        ? TimeOfDay.fromDateTime(_scheduledAt!).format(context)
+                        : '$minutesText:$secondsText',
                     style: theme.textTheme.displayLarge?.copyWith(
                       color: color,
                       letterSpacing: -2.5,
@@ -758,6 +914,39 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildSchedule(BuildContext context) {
+    final rule = _schedule;
+    final description = rule == null
+        ? 'Off'
+        : '${rule.daily ? 'Daily' : '${rule.date!.day}/${rule.date!.month}/${rule.date!.year}'} at ${TimeOfDay(hour: rule.hour, minute: rule.minute).format(context)}';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 0, 18, 5),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: Text('Schedule · $description')),
+              TextButton(
+                onPressed: _armed || _preparing ? null : _configureSchedule,
+                child: const Text('Set time'),
+              ),
+              if (rule != null)
+                TextButton(
+                  onPressed: _armed || _preparing ? null : _clearSchedule,
+                  child: const Text('Clear'),
+                ),
+            ],
+          ),
+          if (rule != null)
+            const Text(
+              'Local start arms the next occurrence. A visible warning allows cancellation. No automatic arming after restart.',
+            ),
+        ],
       ),
     );
   }
@@ -938,6 +1127,96 @@ class _IdleLimitDialogState extends State<_IdleLimitDialog> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ScheduleDialog extends StatefulWidget {
+  const _ScheduleDialog({required this.now, this.initial});
+  final DateTime Function() now;
+  final ScheduleRule? initial;
+  @override
+  State<_ScheduleDialog> createState() => _ScheduleDialogState();
+}
+
+class _ScheduleDialogState extends State<_ScheduleDialog> {
+  late bool _daily = widget.initial?.daily ?? false;
+  late DateTime _day =
+      widget.initial?.date ?? widget.now().add(const Duration(minutes: 5));
+  late TimeOfDay _time = widget.initial == null
+      ? TimeOfDay.fromDateTime(widget.now().add(const Duration(minutes: 5)))
+      : TimeOfDay(hour: widget.initial!.hour, minute: widget.initial!.minute);
+  ScheduleRule get _rule => ScheduleRule(
+    hour: _time.hour,
+    minute: _time.minute,
+    date: _daily ? null : _day,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final next = _rule.nextAfter(widget.now());
+    return AlertDialog(
+      title: const Text('Schedule shutdown'),
+      scrollable: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Daily time'),
+            value: _daily,
+            onChanged: (value) => setState(() => _daily = value),
+          ),
+          if (!_daily)
+            OutlinedButton(
+              onPressed: () async {
+                final now = widget.now();
+                final date = await showDatePicker(
+                  context: context,
+                  firstDate: DateUtils.dateOnly(now),
+                  lastDate: DateTime(now.year + 1, now.month, now.day),
+                  initialDate:
+                      DateUtils.dateOnly(_day).isBefore(DateUtils.dateOnly(now))
+                      ? now
+                      : _day,
+                );
+                if (mounted && date != null) setState(() => _day = date);
+              },
+              child: Text('${_day.day}/${_day.month}/${_day.year}'),
+            ),
+          OutlinedButton(
+            onPressed: () async {
+              final time = await showTimePicker(
+                context: context,
+                initialTime: _time,
+              );
+              if (mounted && time != null) setState(() => _time = time);
+            },
+            child: Text(_time.format(context)),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            next == null
+                ? 'Choose a future, unambiguous local time.'
+                : 'Next warning: ${next.toString().substring(0, 16)} (local time).',
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Saving does not arm the shutdown. Start monitoring locally to arm it. Keyboard or mouse activity during the 10-second warning cancels the schedule. Sleep, clock changes or a hidden warning also cancel it.',
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: next == null ? null : () => Navigator.pop(context, _rule),
+          child: const Text('Set schedule'),
+        ),
+      ],
     );
   }
 }

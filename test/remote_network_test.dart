@@ -139,4 +139,124 @@ void main() {
     await limited.drain<void>();
     expect(calls, [RemoteCommand.start, RemoteCommand.stop]);
   });
+
+  test(
+    'local approval issues independent keys and revocation rejects old challenge',
+    () async {
+      final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final udpPort = udp.port;
+      udp.close();
+      final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = tcp.port;
+      await tcp.close();
+      const address = '127.0.0.1';
+      final baseInvite = RemoteInvite(randomToken(16), 'Lab', randomToken(32), [
+        address,
+      ]);
+      final calls = <RemoteCommand>[];
+      final host = await openRemoteHost(
+        baseInvite,
+        (command) async {
+          calls.add(command);
+          return {'ok': true};
+        },
+        udpPort: udpPort,
+        httpPort: port,
+        initialCredential: false,
+      );
+      addTearDown(host.close);
+      expect(host.credentials, isEmpty);
+      await expectLater(
+        sendCommand(baseInvite, address, RemoteCommand.status, httpPort: port),
+        throwsFormatException,
+      );
+      final first = host.addCredential('Phone A');
+      final second = host.addCredential('Phone B');
+      expect(first.invite.id, isNot(second.invite.id));
+      expect(first.invite.key, isNot(second.invite.key));
+      expect(host.credentials.map((item) => item.label), [
+        'Phone A',
+        'Phone B',
+      ]);
+      expect(await discoverHosts(broadcast: address, udpPort: udpPort), {
+        first.invite.id: address,
+        second.invite.id: address,
+      });
+      expect(
+        await sendCommand(
+          first.invite,
+          address,
+          RemoteCommand.status,
+          httpPort: port,
+        ),
+        {'ok': true},
+      );
+      expect(
+        await sendCommand(
+          second.invite,
+          address,
+          RemoteCommand.status,
+          httpPort: port,
+        ),
+        {'ok': true},
+      );
+
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() => client.close(force: true));
+      final uri = 'http://$address:$port/${first.invite.id}';
+      final challengeReply = await (await client.getUrl(
+        Uri.parse('$uri/challenge'),
+      )).close();
+      final challenge = await ascii.decoder.bind(challengeReply).join();
+      final encrypted = await AesGcm.with256bits().encrypt(
+        utf8.encode('{"command":"shutdown"}'),
+        secretKey: SecretKey(base64Url.decode(first.invite.key)),
+        aad: ascii.encode('autoshut/1/${first.invite.id}/$challenge/request'),
+      );
+      final body = base64UrlEncode(encrypted.concatenation());
+      expect(host.revokeCredential(first.invite.id), isTrue);
+      expect(host.credentials.map((item) => item.label), ['Phone B']);
+      final req = await client.postUrl(Uri.parse('$uri/$challenge'));
+      req.contentLength = body.length;
+      req.write(body);
+      final reply = await req.close();
+      expect(reply.statusCode, HttpStatus.notFound);
+      await reply.drain<void>();
+      await expectLater(
+        sendCommand(
+          first.invite,
+          address,
+          RemoteCommand.shutdown,
+          httpPort: port,
+        ),
+        throwsFormatException,
+      );
+      expect(
+        await sendCommand(
+          second.invite,
+          address,
+          RemoteCommand.stop,
+          httpPort: port,
+        ),
+        {'ok': true},
+      );
+      expect(calls, [
+        RemoteCommand.status,
+        RemoteCommand.status,
+        RemoteCommand.stop,
+      ]);
+      final browser = await client.getUrl(
+        Uri.parse('http://$address:$port/${second.invite.id}/challenge'),
+      );
+      browser.headers.set('origin', 'https://arbitrary.example');
+      final denied = await browser.close();
+      expect(denied.statusCode, HttpStatus.notFound);
+      await denied.drain<void>();
+      expect(calls, [
+        RemoteCommand.status,
+        RemoteCommand.status,
+        RemoteCommand.stop,
+      ]);
+    },
+  );
 }

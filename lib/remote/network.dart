@@ -29,6 +29,7 @@ Future<RemoteHost> openRemoteHost(
   RemoteHandler handler, {
   int udpPort = discoveryPort,
   int httpPort = controlPort,
+  bool initialCredential = true,
 }) async {
   final server = await HttpServer.bind(InternetAddress.anyIPv4, httpPort);
   try {
@@ -36,7 +37,7 @@ Future<RemoteHost> openRemoteHost(
       InternetAddress.anyIPv4,
       udpPort,
     );
-    return _LanHost(invite, handler, server, discovery);
+    return _LanHost(invite, handler, server, discovery, initialCredential);
   } catch (_) {
     await server.close(force: true);
     rethrow;
@@ -75,7 +76,15 @@ Future<Map<String, String>> discoverHosts({
 }
 
 class _LanHost implements RemoteHost {
-  _LanHost(this.invite, this._handler, this._server, this._discovery) {
+  _LanHost(
+    this.invite,
+    this._handler,
+    this._server,
+    this._discovery,
+    bool initialCredential,
+  ) {
+    if (initialCredential)
+      _credentials[invite.id] = RemoteCredential('Initial controller', invite);
     _server.idleTimeout = const Duration(seconds: 5);
     _server.listen(_receive);
     _discovery.listen((event) {
@@ -87,7 +96,9 @@ class _LanHost implements RemoteHost {
         return;
       }
       if (ascii.decode(packet.data, allowInvalid: true) == _probe) {
-        _discovery.send(ascii.encode(invite.id), packet.address, packet.port);
+        for (final id in _credentials.keys) {
+          _discovery.send(ascii.encode(id), packet.address, packet.port);
+        }
       }
     });
   }
@@ -99,7 +110,42 @@ class _LanHost implements RemoteHost {
   final RawDatagramSocket _discovery;
   // Tie one-use challenges to their requester and limit outstanding
   // challenges from a single LAN peer to preserve service for others.
-  final _challenges = <String, ({String address, int expires})>{};
+  final _challenges = <String, ({String id, String address, int expires})>{};
+  final _credentials = <String, RemoteCredential>{};
+
+  @override
+  List<RemoteCredential> get credentials =>
+      List.unmodifiable(_credentials.values);
+
+  @override
+  RemoteCredential addCredential(String label) {
+    final clean = label.trim();
+    if (_closed ||
+        clean.isEmpty ||
+        clean.length > 48 ||
+        _credentials.length >= 20) {
+      throw StateError('Cannot add this controller.');
+    }
+    final credential = RemoteCredential(
+      clean,
+      RemoteInvite(
+        randomToken(16),
+        invite.name,
+        randomToken(32),
+        List.unmodifiable(invite.addresses),
+      ),
+    );
+    _credentials[credential.invite.id] = credential;
+    return credential;
+  }
+
+  @override
+  bool revokeCredential(String id) {
+    final removed = _credentials.remove(id) != null;
+    _challenges.removeWhere((_, challenge) => challenge.id == id);
+    return removed;
+  }
+
   final _clock = Stopwatch()..start();
   bool _closed = false;
 
@@ -109,10 +155,13 @@ class _LanHost implements RemoteHost {
     try {
       final path = request.uri.pathSegments;
       final address = request.connectionInfo?.remoteAddress.address ?? '';
+      final credential = path.length == 2 ? _credentials[path.first] : null;
       if (_closed ||
           !isLanAddress(address) ||
-          path.length != 2 ||
-          path.first != invite.id) {
+          credential == null ||
+          // Do not accept browser-originated requests or cross-origin forms.
+          request.headers.value('origin') != null ||
+          request.headers.value('sec-fetch-site') != null) {
         response.statusCode = HttpStatus.notFound;
         return;
       }
@@ -128,7 +177,11 @@ class _LanHost implements RemoteHost {
           return;
         }
         final challenge = randomToken(24);
-        _challenges[challenge] = (address: address, expires: now + 12000);
+        _challenges[challenge] = (
+          id: credential.invite.id,
+          address: address,
+          expires: now + 12000,
+        );
         response.write(challenge);
         return;
       }
@@ -141,25 +194,29 @@ class _LanHost implements RemoteHost {
       final challenge = path.last;
       final pending = _challenges[challenge];
       if (pending == null ||
+          pending.id != credential.invite.id ||
           pending.address != address ||
           pending.expires < _clock.elapsedMilliseconds) {
         response.statusCode = HttpStatus.unauthorized;
         return;
       }
       final raw = await _read(request);
-      final command = await _open(invite, challenge, 'request', raw);
+      final command = await _open(credential.invite, challenge, 'request', raw);
       final operation = RemoteCommand.values.byName(
         command['command'] as String,
       );
       // Consume only after authentication. No await between consuming and dispatch.
       if (_closed ||
+          _credentials[credential.invite.id] != credential ||
           (_challenges.remove(challenge)?.expires ?? -1) <
               _clock.elapsedMilliseconds) {
         response.statusCode = HttpStatus.unauthorized;
         return;
       }
       final result = await _handler(operation);
-      response.write(await _seal(invite, challenge, 'response', result));
+      response.write(
+        await _seal(credential.invite, challenge, 'response', result),
+      );
     } catch (_) {
       response.statusCode = HttpStatus.badRequest;
     } finally {
@@ -175,6 +232,7 @@ class _LanHost implements RemoteHost {
   Future<void> close() async {
     _closed = true;
     _challenges.clear();
+    _credentials.clear();
     _discovery.close();
     await _server.close(force: true);
   }

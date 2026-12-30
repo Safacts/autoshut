@@ -5,6 +5,7 @@ Future<RemoteHost> openRemoteHost(
   RemoteHandler handler, {
   int udpPort = discoveryPort,
   int httpPort = controlPort,
+  bool initialCredential = true,
 }) async => throw UnsupportedError('LAN control requires a native app.');
 
 String localDeviceName() => "AutoShut";
