@@ -269,6 +269,7 @@ class _HomePageState extends State<HomePage> {
         _stop(message: 'Remote shutdown cancelled.');
         return;
       }
+      final previousShutdownAt = _shutdownAt;
       if (activityResumed || interrupted) _shutdownAt = null;
       _previousPoll = elapsed;
       _previousIdle = idleMilliseconds;
@@ -286,6 +287,31 @@ class _HomePageState extends State<HomePage> {
       }
 
       final shutdownAt = _shutdownAt;
+      // Bring the cancellable warning to the foreground even when AutoShut
+      // was minimized. Fail closed if the OS refuses to show the warning.
+      if (shutdownAt != null && !_demo) {
+        if (_settingsOpen || _remoteDialogOpen) {
+          _stop(message: 'Shutdown cancelled: a settings dialog is open.');
+          return;
+        }
+        final previousWarning = previousShutdownAt == shutdownAt;
+        if (!previousWarning) {
+          await _desktop.invokeMethod<void>('presentShutdownWarning');
+          if (!_isCurrent(session)) return;
+        } else {
+          final visible = await _desktop.invokeMethod<bool>(
+            'isShutdownWarningVisible',
+          );
+          if (!_isCurrent(session)) return;
+          if (visible != true) {
+            _stop(
+              message:
+                  'Shutdown cancelled: the warning could not stay visible.',
+            );
+            return;
+          }
+        }
+      }
       final untilShutdown = shutdownAt == null
           ? null
           : Duration(
@@ -543,7 +569,7 @@ class _HomePageState extends State<HomePage> {
               ),
               if (!_demo && hasPreferences)
                 TextButton.icon(
-                  onPressed: _showRemote,
+                  onPressed: _remainingSeconds == null ? _showRemote : null,
                   icon: Icon(
                     _remoteHost == null ? Icons.link_off : Icons.link,
                     size: 16,
