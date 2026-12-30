@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'local_browser/dialog.dart';
+import 'local_browser/local_browser.dart';
 import 'remote/controller.dart';
 import 'remote/host_dialog.dart';
 import 'remote/remote.dart';
@@ -108,9 +110,11 @@ class HomePage extends StatefulWidget {
     super.key,
     this.createStopwatch = Stopwatch.new,
     this.now = DateTime.now,
+    this.createLocalBrowser = openLocalBrowser,
   });
 
   final DateTime Function() now;
+  final Future<LocalBrowserControl> Function(LocalBrowserHandler) createLocalBrowser;
 
   final Stopwatch Function() createStopwatch;
 
@@ -141,9 +145,12 @@ class _HomePageState extends State<HomePage> {
   bool get _scheduled => _scheduledAt != null;
   bool _settingsOpen = false;
   bool _remoteDialogOpen = false;
+  bool _browserDialogOpen = false;
+  bool _browserMutation = false;
+  LocalBrowserControl? _localBrowser;
 
   bool get _handlingLocalInput =>
-      _settingsOpen || _remoteDialogOpen || _preparing || _requestingShutdown;
+      _settingsOpen || _remoteDialogOpen || _browserDialogOpen || _browserMutation || _preparing || _requestingShutdown;
   RemoteHost? _remoteHost;
   bool _preparing = false;
   bool _requestingShutdown = false;
@@ -199,7 +206,7 @@ class _HomePageState extends State<HomePage> {
     bool remoteCountdown = false,
     RemoteHost? source,
   }) async {
-    if (_armed || _preparing || _settingsOpen || _remoteDialogOpen) return;
+    if (_armed || _handlingLocalInput) return;
     final session = ++_session;
     if (!_demo && defaultTargetPlatform == TargetPlatform.macOS) {
       setState(() {
@@ -358,7 +365,7 @@ class _HomePageState extends State<HomePage> {
       // Bring the cancellable warning to the foreground even when AutoShut
       // was minimized. Fail closed if the OS refuses to show the warning.
       if (shutdownAt != null && !_demo) {
-        if (_settingsOpen || _remoteDialogOpen) {
+        if (_settingsOpen || _remoteDialogOpen || _browserDialogOpen || _browserMutation) {
           _stop(message: 'Shutdown cancelled: a settings dialog is open.');
           return;
         }
@@ -440,6 +447,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _settings() async {
+    if (_armed || _handlingLocalInput) return;
     final preferences = _preferences!;
     _settingsOpen = true;
     try {
@@ -455,7 +463,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _configureSchedule() async {
-    if (_armed || _preparing || _settingsOpen) return;
+    if (_armed || _handlingLocalInput) return;
     _settingsOpen = true;
     try {
       final result = await showDialog<ScheduleRule?>(
@@ -485,7 +493,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _clearSchedule() async {
-    if (_armed || _preparing || _settingsOpen) return;
+    if (_armed || _handlingLocalInput) return;
     _settingsOpen = true;
     try {
       final removed = await _preferences!.remove(_schedulePreference);
@@ -600,7 +608,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _showRemote() async {
-    _remoteDialogOpen = true;
+    if (_handlingLocalInput || _remainingSeconds != null) return;
+    setState(() => _remoteDialogOpen = true);
     try {
       await showDialog<void>(
         context: context,
@@ -613,7 +622,116 @@ class _HomePageState extends State<HomePage> {
         ),
       );
     } finally {
-      _remoteDialogOpen = false;
+      if (mounted) setState(() => _remoteDialogOpen = false);
+    }
+  }
+
+  Map<String, Object?> _browserStatus({String? error}) => {
+    'armed': _armed,
+    'busy': _handlingLocalInput,
+    'idleLimit': _limit,
+    'scheduled': _scheduled,
+    'schedule': _schedule?.encode(),
+    'remaining': _remainingSeconds,
+    if (error != null) 'error': error,
+  };
+
+  Future<Map<String, Object?>> _handleLocalBrowser(
+    LocalBrowserCommand command, Object? value,
+  ) async {
+    if (!mounted || _localBrowser == null || _preferences == null) {
+      return {'error': 'Local browser access is off.'};
+    }
+    if (command == LocalBrowserCommand.status) return _browserStatus();
+    if (_handlingLocalInput) {
+      return _browserStatus(error: 'Close desktop configuration dialogs or wait until the desktop is ready.');
+    }
+    if (command == LocalBrowserCommand.stop) {
+      if (_armed) {
+        _stop(message: 'Monitoring stopped from this computer’s browser.');
+      }
+      return _browserStatus();
+    }
+    if (_armed) {
+      return _browserStatus(error: 'Stop monitoring before editing settings.');
+    }
+    setState(() => _browserMutation = true);
+    String? error;
+    try {
+      final prefs = _preferences!;
+      switch (command) {
+        case LocalBrowserCommand.status:
+        case LocalBrowserCommand.stop:
+          break;
+        case LocalBrowserCommand.setIdle:
+          if (value is! int || value < 1 || value > 3599) {
+            error = 'Choose 1–3599 seconds.';
+          } else if (!await prefs.setInt('idle_limit', value)) {
+            error = 'Could not save idle limit.';
+          } else if (mounted) {
+            setState(() => _limit = value);
+          }
+        case LocalBrowserCommand.setSchedule:
+          final rule = ScheduleRule.decode(value is String ? value : null);
+          if (rule == null || rule.nextAfter(widget.now()) == null) {
+            error = 'Choose a future, unambiguous local schedule time.';
+          } else if (!await prefs.setString(_schedulePreference, rule.encode())) {
+            error = 'Could not save schedule.';
+          } else if (mounted) {
+            setState(() => _schedule = rule);
+          }
+        case LocalBrowserCommand.clearSchedule:
+          if (!await prefs.remove(_schedulePreference)) {
+            error = 'Could not clear schedule.';
+          } else if (mounted) {
+            setState(() => _schedule = null);
+          }
+      }
+    } catch (_) {
+      error = 'Could not save local configuration.';
+    } finally {
+      if (mounted) {
+        setState(() {
+          _browserMutation = false;
+          if (error == null) {
+            _message = 'Configuration updated from this computer’s browser. Monitoring remains off.';
+          }
+        });
+      }
+    }
+    return _browserStatus(error: error);
+  }
+
+  Future<LocalBrowserControl> _enableLocalBrowser() async {
+    final control = await widget.createLocalBrowser(_handleLocalBrowser);
+    if (!mounted) {
+      await control.close();
+      throw StateError('AutoShut closed.');
+    }
+    setState(() => _localBrowser = control);
+    return control;
+  }
+
+  Future<void> _disableLocalBrowser() async {
+    final control = _localBrowser;
+    setState(() => _localBrowser = null);
+    await control?.close();
+  }
+
+  Future<void> _showLocalBrowser() async {
+    if (_handlingLocalInput || _remainingSeconds != null) return;
+    setState(() => _browserDialogOpen = true);
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => LocalBrowserDialog(
+          initial: _localBrowser,
+          enable: _enableLocalBrowser,
+          disable: _disableLocalBrowser,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _browserDialogOpen = false);
     }
   }
 
@@ -623,6 +741,7 @@ class _HomePageState extends State<HomePage> {
     _armedTime.stop();
     if (_demo) HardwareKeyboard.instance.removeHandler(_onDemoKey);
     unawaited(_remoteHost?.close());
+    unawaited(_localBrowser?.close());
     super.dispose();
   }
 
@@ -705,7 +824,7 @@ class _HomePageState extends State<HomePage> {
               ),
               if (!_demo && hasPreferences)
                 TextButton.icon(
-                  onPressed: _remainingSeconds == null && !_preparing
+                  onPressed: _remainingSeconds == null && !_handlingLocalInput
                       ? _showRemote
                       : null,
                   icon: Icon(
@@ -734,6 +853,18 @@ class _HomePageState extends State<HomePage> {
           if (_schedule == null || _armed && !_scheduled)
             _buildIdleLimit(context),
           if (!_demo) _buildSchedule(context),
+          if (!_demo)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: _remainingSeconds == null && !_handlingLocalInput ? _showLocalBrowser : null,
+                  icon: Icon(_localBrowser == null ? Icons.language : Icons.link, size: 16),
+                  label: Text(_localBrowser == null ? 'Local browser' : 'Local browser · enabled'),
+                ),
+              ),
+            ),
         ],
         if (_message case final message?) ...[
           const Divider(),
@@ -770,7 +901,7 @@ class _HomePageState extends State<HomePage> {
                     )
                   else
                     FilledButton(
-                      onPressed: _preparing || _settingsOpen ? null : _start,
+                      onPressed: _handlingLocalInput ? null : _start,
                       child: Text(
                         _preparing
                             ? 'Checking permissions…'
@@ -932,12 +1063,12 @@ class _HomePageState extends State<HomePage> {
             children: [
               Expanded(child: Text('Schedule · $description')),
               TextButton(
-                onPressed: _armed || _preparing ? null : _configureSchedule,
+                onPressed: _armed || _handlingLocalInput ? null : _configureSchedule,
                 child: const Text('Set time'),
               ),
               if (rule != null)
                 TextButton(
-                  onPressed: _armed || _preparing ? null : _clearSchedule,
+                  onPressed: _armed || _handlingLocalInput ? null : _clearSchedule,
                   child: const Text('Clear'),
                 ),
             ],
@@ -981,7 +1112,7 @@ class _HomePageState extends State<HomePage> {
           Tooltip(
             message: 'Change idle limit',
             child: TextButton(
-              onPressed: _armed || _preparing ? null : _settings,
+              onPressed: _armed || _handlingLocalInput ? null : _settings,
               child: const Text('Edit'),
             ),
           ),
