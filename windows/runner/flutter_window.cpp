@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -19,9 +20,25 @@ std::optional<DWORD> IdleMilliseconds() {
   return static_cast<DWORD>(GetTickCount64()) - input.dwTime;
 }
 
+bool WarningVisible(HWND window) {
+  return window && IsWindowVisible(window) && !IsIconic(window) &&
+         GetForegroundWindow() == window;
+}
+
 void HandleIdleCall(
-    const flutter::MethodCall<flutter::EncodableValue>& call,
+    HWND window, const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (call.method_name() == "presentShutdownWarning") {
+    if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    ShowWindow(window, SW_SHOW);
+    SetForegroundWindow(window);
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "isShutdownWarningVisible") {
+    result->Success(flutter::EncodableValue(WarningVisible(window)));
+    return;
+  }
   if (call.method_name() != "idleMilliseconds" &&
       call.method_name() != "shutdownIfStillIdle") {
     result->NotImplemented();
@@ -75,7 +92,8 @@ void HandleIdleCall(
   // Recheck immediately before requesting shutdown so input received after
   // the Flutter sample still cancels the pending shutdown.
   const auto idle = IdleMilliseconds();
-  const bool still_idle = idle && static_cast<int64_t>(*idle) >= expected_idle;
+  const bool still_idle = idle && WarningVisible(window) &&
+                          static_cast<int64_t>(*idle) >= expected_idle;
   const bool accepted =
       still_idle && ExitWindowsEx(
                         EWX_POWEROFF,
@@ -118,7 +136,10 @@ bool FlutterWindow::OnCreate() {
   idle_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "autoshut/desktop",
       &flutter::StandardMethodCodec::GetInstance());
-  idle_channel_->SetMethodCallHandler(HandleIdleCall);
+  idle_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleIdleCall(GetHandle(), call, std::move(result));
+      });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {

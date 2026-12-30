@@ -21,8 +21,19 @@ class MainFlutterWindow: NSWindow {
     return Int64(seconds * 1000)
   }
 
+  private var warningVisible: Bool {
+    isVisible && !isMiniaturized && isKeyWindow && NSApp.isActive
+  }
+
   private func handleIdleCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
+    case "presentShutdownWarning":
+      if isMiniaturized { deminiaturize(nil) }
+      NSApp.activate(ignoringOtherApps: true)
+      makeKeyAndOrderFront(nil)
+      result(nil)
+    case "isShutdownWarningVisible":
+      result(warningVisible)
     case "prepareMonitoring":
       DispatchQueue.global(qos: .userInitiated).async {
         let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow")
@@ -69,7 +80,7 @@ class MainFlutterWindow: NSWindow {
           code: "idle_unavailable", message: "Could not recheck macOS idle time.", details: nil))
         return
       }
-      if idle < expectedIdle.int64Value {
+      if !warningVisible || idle < expectedIdle.int64Value {
         result(false)
         return
       }

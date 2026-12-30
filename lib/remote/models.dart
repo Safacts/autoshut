@@ -18,17 +18,31 @@ class RemoteInvite {
   final List<String> addresses;
 
   factory RemoteInvite.parse(String text) {
+    if (text.length > 4096) {
+      throw const FormatException('Invalid AutoShut invitation.');
+    }
     final uri = Uri.parse(text.trim());
     final fields = uri.queryParameters;
+    final all = uri.queryParametersAll;
     final id = fields['id'] ?? '';
     final name = fields['name'] ?? '';
     final key = fields['key'] ?? '';
     final addresses = uri.queryParametersAll['ip'] ?? [];
     if (uri.scheme != 'autoshut' ||
         uri.host != 'pair' ||
-        base64Url.decode(id).length != 16 ||
-        base64Url.decode(key).length != 32 ||
-        name.isEmpty ||
+        uri.path.isNotEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasPort ||
+        uri.hasFragment ||
+        all.keys.any(
+          (key) => !const {'id', 'name', 'key', 'ip'}.contains(key),
+        ) ||
+        const ['id', 'name', 'key'].any((key) => all[key]?.length != 1) ||
+        !RegExp(r'^[A-Za-z0-9_-]{22}==$').hasMatch(id) ||
+        !RegExp(r'^[A-Za-z0-9_-]{43}=$').hasMatch(key) ||
+        base64UrlEncode(base64Url.decode(id)) != id ||
+        base64UrlEncode(base64Url.decode(key)) != key ||
+        name.trim().isEmpty ||
         name.length > 80 ||
         addresses.length > 16 ||
         addresses.any((address) => !isLanAddress(address))) {
@@ -49,7 +63,9 @@ bool isLanAddress(String address) {
   final parts = address.split('.');
   if (parts.length != 4 ||
       !parts.every(
-        (part) => RegExp(r'^\d{1,3}$').hasMatch(part) && int.parse(part) < 256,
+        (part) =>
+            RegExp(r'^(0|[1-9]\d{0,2})$').hasMatch(part) &&
+            int.parse(part) < 256,
       )) {
     return false;
   }

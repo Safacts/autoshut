@@ -12,7 +12,10 @@ launch. Keep the app open while monitoring, or close it to stop.
    permission if prompted.
 3. Move the mouse or press a key during the warning to cancel that countdown.
    Select **Stop monitoring** to turn monitoring off. Every shutdown has a
-   warning of at least five seconds.
+   warning of at least five seconds. The app attempts to restore its warning
+   window if minimized. If the operating system does not permit the window to
+   be visible and active, the shutdown is cancelled instead of occurring
+   silently. If you hide the warning or switch away, AutoShut also cancels.
 
 | Platform | Requirements |
 | --- | --- |
@@ -46,7 +49,12 @@ pairing links** to remove access for all phones.
 A pairing link contains a 256-bit key. Share it only with a controller you
 trust. Discovery exposes a random device identifier. Device status and commands
 are authenticated and encrypted, and the desktop accepts each request challenge
-once. The desktop uses your normal account permissions for power requests.
+once and binds it to the requesting LAN address. Each LAN peer may hold at
+most 16 outstanding challenges, which expire after 12 seconds. The desktop
+uses your normal account permissions for power requests. Pairing credentials
+are stored in the app's local preferences; any copied pairing link must be
+treated as a password. Revocation currently resets all controllers together.
+Do not forward the LAN ports to the Internet.
 
 ## Build releases
 
@@ -96,3 +104,8 @@ keyboard activity clears the countdown. Re-arm in a session where shutdown
 is acceptable and allow the countdown to finish.
 
 Made by Aadi.
+
+## Product readiness
+
+See [PRODUCT_READINESS.md](PRODUCT_READINESS.md) for the current supported
+features, security boundaries, review checklist, and remaining launch gates.

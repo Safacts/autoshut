@@ -12,6 +12,7 @@ namespace {
 constexpr guint kWaylandIdleThresholdMs = 1000;
 
 struct IdleMonitor {
+  GtkWindow* window = nullptr;
   GDBusConnection* session_bus = nullptr;
   wl_display* wayland = nullptr;
   wl_registry* registry = nullptr;
@@ -142,15 +143,32 @@ void OnPowerOff(GObject* connection, GAsyncResult* result, gpointer data) {
   fl_method_call_respond_success(call, accepted, nullptr);
 }
 
+bool WarningVisible(IdleMonitor* monitor) {
+  return monitor->window &&
+         gtk_widget_get_mapped(GTK_WIDGET(monitor->window)) &&
+         gtk_window_is_active(monitor->window);
+}
+
 void OnMethodCall(FlMethodChannel*, FlMethodCall* call, gpointer data) {
+  auto* monitor = static_cast<IdleMonitor*>(data);
   const gchar* method = fl_method_call_get_name(call);
+  if (g_str_equal(method, "presentShutdownWarning")) {
+    gtk_window_deiconify(monitor->window);
+    gtk_window_present(monitor->window);
+    fl_method_call_respond_success(call, nullptr, nullptr);
+    return;
+  }
+  if (g_str_equal(method, "isShutdownWarningVisible")) {
+    g_autoptr(FlValue) visible = fl_value_new_bool(WarningVisible(monitor));
+    fl_method_call_respond_success(call, visible, nullptr);
+    return;
+  }
   const bool read = g_str_equal(method, "idleMilliseconds");
   if (!read && !g_str_equal(method, "shutdownIfStillIdle")) {
     fl_method_call_respond_not_implemented(call, nullptr);
     return;
   }
 
-  auto* monitor = static_cast<IdleMonitor*>(data);
   g_autoptr(GDBusConnection) system_bus =
       read ? nullptr : g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, nullptr);
   const gint64 idle = ReadIdle(monitor);
@@ -172,7 +190,7 @@ void OnMethodCall(FlMethodChannel*, FlMethodCall* call, gpointer data) {
       fl_value_get_int(argument) < 1000) {
     fl_method_call_respond_error(call, "invalid_idle", "Expected an idle time.",
                                  nullptr, nullptr);
-  } else if (idle < fl_value_get_int(argument)) {
+  } else if (!WarningVisible(monitor) || idle < fl_value_get_int(argument)) {
     g_autoptr(FlValue) skipped = fl_value_new_bool(FALSE);
     fl_method_call_respond_success(call, skipped, nullptr);
   } else if (!system_bus) {
@@ -192,6 +210,7 @@ void OnMethodCall(FlMethodChannel*, FlMethodCall* call, gpointer data) {
 
 void register_idle_monitor(FlView* view) {
   auto* monitor = new IdleMonitor();
+  monitor->window = GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(view)));
   monitor->session_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
   if (g_getenv("WAYLAND_DISPLAY")) InitializeWayland(monitor);
   auto* messenger = fl_engine_get_binary_messenger(fl_view_get_engine(view));

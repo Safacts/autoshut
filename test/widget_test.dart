@@ -103,6 +103,8 @@ void main() {
     var lastInput = tester.binding.clock.now();
     final requests = <int>[];
     messenger.setMockMethodCallHandler(desktop, (call) async {
+      if (call.method == 'presentShutdownWarning') return null;
+      if (call.method == 'isShutdownWarningVisible') return true;
       if (call.method == 'idleMilliseconds') {
         return tester.binding.clock.now().difference(lastInput).inMilliseconds;
       }
@@ -138,6 +140,8 @@ void main() {
     late DateTime initial;
     final requests = <int>[];
     messenger.setMockMethodCallHandler(desktop, (call) async {
+      if (call.method == 'presentShutdownWarning') return null;
+      if (call.method == 'isShutdownWarningVisible') return true;
       if (call.method == 'idleMilliseconds') {
         return tester.binding.clock.now().difference(initial).inMilliseconds;
       }
@@ -160,6 +164,38 @@ void main() {
     expect(find.text('Stop monitoring'), findsOneWidget);
     await tester.tap(find.text('Stop monitoring'));
     await tester.pump();
+  });
+
+  testOnDesktop('cancels when the shutdown warning cannot stay visible', (
+    tester,
+  ) async {
+    late DateTime initial;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(desktop, (call) async {
+      calls.add(call.method);
+      switch (call.method) {
+        case 'idleMilliseconds':
+          return tester.binding.clock.now().difference(initial).inMilliseconds;
+        case 'presentShutdownWarning':
+          return null;
+        case 'isShutdownWarningVisible':
+          return false;
+        default:
+          fail('Shutdown must never be requested when the warning is hidden');
+      }
+    });
+    await openApp(tester);
+    initial = tester.binding.clock.now();
+    await startMonitoring(tester);
+    await advance(tester, 4);
+    expect(calls, contains('presentShutdownWarning'));
+    expect(calls, contains('isShutdownWarningVisible'));
+    expect(calls, isNot(contains('shutdownIfStillIdle')));
+    expect(find.text('Monitoring is off'), findsOneWidget);
+    expect(
+      find.textContaining('warning could not stay visible'),
+      findsOneWidget,
+    );
   });
 
   testOnDesktop('stopping during a pending sample ignores the stale reply', (

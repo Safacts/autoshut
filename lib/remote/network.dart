@@ -53,7 +53,10 @@ Future<Map<String, String>> discoverHosts({
   final subscription = socket.listen((event) {
     if (event != RawSocketEvent.read) return;
     final packet = socket.receive();
-    if (packet == null || packet.port != udpPort || packet.data.length != 24) {
+    if (packet == null ||
+        packet.port != udpPort ||
+        packet.data.length != 24 ||
+        !isLanAddress(packet.address.address)) {
       return;
     }
     final id = ascii.decode(packet.data, allowInvalid: true);
@@ -94,7 +97,9 @@ class _LanHost implements RemoteHost {
   final RemoteHandler _handler;
   final HttpServer _server;
   final RawDatagramSocket _discovery;
-  final _challenges = <String, int>{};
+  // Tie one-use challenges to their requester and limit outstanding
+  // challenges from a single LAN peer to preserve service for others.
+  final _challenges = <String, ({String address, int expires})>{};
   final _clock = Stopwatch()..start();
   bool _closed = false;
 
@@ -103,8 +108,9 @@ class _LanHost implements RemoteHost {
     response.headers.contentType = ContentType.text;
     try {
       final path = request.uri.pathSegments;
+      final address = request.connectionInfo?.remoteAddress.address ?? '';
       if (_closed ||
-          !isLanAddress(request.connectionInfo?.remoteAddress.address ?? '') ||
+          !isLanAddress(address) ||
           path.length != 2 ||
           path.first != invite.id) {
         response.statusCode = HttpStatus.notFound;
@@ -112,13 +118,17 @@ class _LanHost implements RemoteHost {
       }
       if (path.last == 'challenge' && request.method == 'GET') {
         final now = _clock.elapsedMilliseconds;
-        _challenges.removeWhere((_, expires) => expires < now);
-        if (_challenges.length >= 256) {
+        _challenges.removeWhere((_, challenge) => challenge.expires < now);
+        if (_challenges.length >= 256 ||
+            _challenges.values
+                    .where((item) => item.address == address)
+                    .length >=
+                16) {
           response.statusCode = HttpStatus.tooManyRequests;
           return;
         }
         final challenge = randomToken(24);
-        _challenges[challenge] = now + 12000;
+        _challenges[challenge] = (address: address, expires: now + 12000);
         response.write(challenge);
         return;
       }
@@ -129,8 +139,10 @@ class _LanHost implements RemoteHost {
         return;
       }
       final challenge = path.last;
-      final expires = _challenges[challenge];
-      if (expires == null || expires < _clock.elapsedMilliseconds) {
+      final pending = _challenges[challenge];
+      if (pending == null ||
+          pending.address != address ||
+          pending.expires < _clock.elapsedMilliseconds) {
         response.statusCode = HttpStatus.unauthorized;
         return;
       }
@@ -141,7 +153,8 @@ class _LanHost implements RemoteHost {
       );
       // Consume only after authentication. No await between consuming and dispatch.
       if (_closed ||
-          (_challenges.remove(challenge) ?? -1) < _clock.elapsedMilliseconds) {
+          (_challenges.remove(challenge)?.expires ?? -1) <
+              _clock.elapsedMilliseconds) {
         response.statusCode = HttpStatus.unauthorized;
         return;
       }
