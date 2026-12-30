@@ -7,6 +7,8 @@ import 'package:cryptography/cryptography.dart';
 import 'models.dart';
 
 const _probe = 'autoshut-discover-v1';
+const _probeV2 = 'autoshut-discover-v2';
+const _idsV2 = 'autoshut-ids-v2:';
 const _maxBody = 4096;
 const _timeout = Duration(seconds: 4);
 final _cipher = AesGcm.with256bits();
@@ -53,20 +55,35 @@ Future<Map<String, String>> discoverHosts({
   socket.broadcastEnabled = true;
   final subscription = socket.listen((event) {
     if (event != RawSocketEvent.read) return;
-    final packet = socket.receive();
-    if (packet == null ||
-        packet.port != udpPort ||
-        packet.data.length != 24 ||
-        !isLanAddress(packet.address.address)) {
-      return;
-    }
-    final id = ascii.decode(packet.data, allowInvalid: true);
-    if (RegExp(r'^[A-Za-z0-9_-]{22}==$').hasMatch(id) && found.length < 256) {
-      found[id] = packet.address.address;
+    // Windows or busy peers may deliver several datagrams in a single
+    // readiness event. Drain every queued packet instead of one only.
+    for (var i = 0; i < 256; i++) {
+      final received = socket.receive();
+      if (received == null) break;
+      if (received.port != udpPort ||
+          received.data.length > 600 ||
+          !isLanAddress(received.address.address)) {
+        continue;
+      }
+      final reply = ascii.decode(received.data, allowInvalid: true);
+      final ids = reply.startsWith(_idsV2)
+          ? reply.substring(_idsV2.length).split(',')
+          : [reply];
+      if (ids.length > 20 ||
+          ids.any((id) => !RegExp(r'^[A-Za-z0-9_-]{22}==$').hasMatch(id))) {
+        continue;
+      }
+      for (final id in ids) {
+        if (found.length < 256) found[id] = received.address.address;
+      }
     }
   });
   try {
-    socket.send(ascii.encode(_probe), InternetAddress(broadcast), udpPort);
+    // A single v2 datagram advertises all approved credentials atomically,
+    // while the v1 probe preserves discovery for older paired hosts.
+    final destination = InternetAddress(broadcast);
+    socket.send(ascii.encode(_probeV2), destination, udpPort);
+    socket.send(ascii.encode(_probe), destination, udpPort);
     await Future<void>.delayed(const Duration(milliseconds: 650));
     return found;
   } finally {
@@ -90,15 +107,24 @@ class _LanHost implements RemoteHost {
     _server.listen(_receive);
     _discovery.listen((event) {
       if (event != RawSocketEvent.read) return;
-      final packet = _discovery.receive();
-      if (packet == null ||
-          !isLanAddress(packet.address.address) ||
-          packet.data.length != _probe.length) {
-        return;
-      }
-      if (ascii.decode(packet.data, allowInvalid: true) == _probe) {
-        for (final id in _credentials.keys) {
-          _discovery.send(ascii.encode(id), packet.address, packet.port);
+      for (var i = 0; i < 256; i++) {
+        final received = _discovery.receive();
+        if (received == null) break;
+        if (!isLanAddress(received.address.address) ||
+            received.data.length != _probe.length) {
+          continue;
+        }
+        final probe = ascii.decode(received.data, allowInvalid: true);
+        if (probe == _probeV2 && _credentials.isNotEmpty) {
+          _discovery.send(
+            ascii.encode('$_idsV2${_credentials.keys.join(',')}'),
+            received.address,
+            received.port,
+          );
+        } else if (probe == _probe) {
+          for (final id in _credentials.keys) {
+            _discovery.send(ascii.encode(id), received.address, received.port);
+          }
         }
       }
     });

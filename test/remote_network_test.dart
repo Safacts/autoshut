@@ -216,6 +216,9 @@ void main() {
       final body = base64UrlEncode(encrypted.concatenation());
       expect(host.revokeCredential(first.invite.id), isTrue);
       expect(host.credentials.map((item) => item.label), ['Phone B']);
+      expect(await discoverHosts(broadcast: address, udpPort: udpPort), {
+        second.invite.id: address,
+      });
       final req = await client.postUrl(Uri.parse('$uri/$challenge'));
       req.contentLength = body.length;
       req.write(body);
@@ -259,4 +262,29 @@ void main() {
       ]);
     },
   );
+
+  test('discovery supports the full bounded twenty-controller set', () async {
+    final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final udpPort = udp.port;
+    udp.close();
+    final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = tcp.port;
+    await tcp.close();
+    const address = '127.0.0.1';
+    final host = await openRemoteHost(
+      RemoteInvite(randomToken(16), 'Lab', randomToken(32), [address]),
+      (_) async => {'ok': true},
+      udpPort: udpPort,
+      httpPort: port,
+      initialCredential: false,
+    );
+    addTearDown(host.close);
+    for (var i = 0; i < 20; i++) {
+      host.addCredential('Controller $i');
+    }
+    expect(() => host.addCredential('Too many'), throwsStateError);
+    expect(await discoverHosts(broadcast: address, udpPort: udpPort), {
+      for (final item in host.credentials) item.invite.id: address,
+    });
+  });
 }
