@@ -261,8 +261,9 @@ void main() {
       messenger.setMockMethodCallHandler(desktop, (call) async {
         if (call.method == 'presentShutdownWarning') return null;
         if (call.method == 'isShutdownWarningVisible') return true;
-        if (call.method == 'idleMilliseconds')
+        if (call.method == 'idleMilliseconds') {
           return 60000 + now().difference(base).inMilliseconds;
+        }
         expect(call.method, 'shutdownIfStillIdle');
         requests.add(call.arguments as int);
         return true;
@@ -298,8 +299,9 @@ void main() {
       messenger.setMockMethodCallHandler(desktop, (call) async {
         if (call.method == 'presentShutdownWarning') return null;
         if (call.method == 'isShutdownWarningVisible') return true;
-        if (call.method == 'idleMilliseconds')
+        if (call.method == 'idleMilliseconds') {
           return now().difference(lastInput).inMilliseconds;
+        }
         fail('No shutdown request allowed after local activity');
       });
       await openApp(tester, now: now);

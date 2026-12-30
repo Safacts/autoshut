@@ -85,6 +85,13 @@ void main() {
       await tester.tap(find.text('Approve new controller'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'My phone');
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, 'Approve'))
+            .onPressed,
+        isNotNull,
+      );
       await tester.tap(find.text('Approve'));
       await tester.pumpAndSettle();
       expect(host.credentials, hasLength(1));

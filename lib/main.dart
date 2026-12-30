@@ -1172,14 +1172,17 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
             OutlinedButton(
               onPressed: () async {
                 final now = widget.now();
+                final first = DateUtils.dateOnly(now);
+                final last = DateTime(now.year + 1, now.month, now.day);
+                final selected = DateUtils.dateOnly(_day);
                 final date = await showDatePicker(
                   context: context,
-                  firstDate: DateUtils.dateOnly(now),
-                  lastDate: DateTime(now.year + 1, now.month, now.day),
+                  firstDate: first,
+                  lastDate: last,
                   initialDate:
-                      DateUtils.dateOnly(_day).isBefore(DateUtils.dateOnly(now))
-                      ? now
-                      : _day,
+                      selected.isBefore(first) || selected.isAfter(last)
+                      ? first
+                      : selected,
                 );
                 if (mounted && date != null) setState(() => _day = date);
               },

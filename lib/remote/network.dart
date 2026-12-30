@@ -83,8 +83,9 @@ class _LanHost implements RemoteHost {
     this._discovery,
     bool initialCredential,
   ) {
-    if (initialCredential)
+    if (initialCredential) {
       _credentials[invite.id] = RemoteCredential('Initial controller', invite);
+    }
     _server.idleTimeout = const Duration(seconds: 5);
     _server.listen(_receive);
     _discovery.listen((event) {
