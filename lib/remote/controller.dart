@@ -34,19 +34,17 @@ class _ControllerPageState extends State<ControllerPage> {
   Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      // Previous versions stored transferable bearer invitations in plain
+      // preferences. This review uses session-only credentials on both ends.
+      if (prefs.containsKey('paired_desktops_v1') &&
+          !await prefs.remove('paired_desktops_v1')) {
+        throw StateError('Could not retire legacy credentials.');
+      }
       if (!mounted) return;
+      _timer?.cancel();
       setState(() {
         _preferences = prefs;
         _loadError = null;
-        for (final value
-            in prefs.getStringList('paired_desktops_v1') ?? <String>[]) {
-          try {
-            final invite = RemoteInvite.parse(value);
-            _devices[invite.id] = invite;
-          } on FormatException {
-            // An invalid saved invitation cannot be used.
-          }
-        }
       });
       unawaited(_refresh());
       _timer = Timer.periodic(const Duration(seconds: 2), (timer) {
@@ -120,12 +118,6 @@ class _ControllerPageState extends State<ControllerPage> {
     }
   }
 
-  Future<bool> _save(Iterable<RemoteInvite> devices) =>
-      _preferences!.setStringList(
-        'paired_desktops_v1',
-        devices.map((device) => device.toString()).toList(),
-      );
-
   void _message(String text) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
@@ -143,8 +135,6 @@ class _ControllerPageState extends State<ControllerPage> {
     }
     setState(() => _saving = true);
     try {
-      final updated = {..._devices, invite.id: invite};
-      if (!await _save(updated.values)) throw StateError('Pairing save failed');
       if (!mounted) return;
       setState(() {
         _devices[invite.id] = invite;
@@ -162,9 +152,6 @@ class _ControllerPageState extends State<ControllerPage> {
     if (_saving || _busy.contains(device.id)) return;
     setState(() => _saving = true);
     try {
-      if (!await _save(_devices.values.where((item) => item.id != device.id))) {
-        throw StateError('Could not save');
-      }
       if (!mounted) return;
       setState(() {
         _devices.remove(device.id);
@@ -280,7 +267,7 @@ class _ControllerPageState extends State<ControllerPage> {
                     if (_devices.isEmpty) ...[
                       const SizedBox(height: 20),
                       const Text(
-                        'Open Remote on a computer and copy its pairing link.',
+                        'On the computer, enable Remote and approve a controller. Copy its private link. Pairing lasts only for this app session.',
                       ),
                       const SizedBox(height: 12),
                       Align(
@@ -310,6 +297,8 @@ class _ControllerPageState extends State<ControllerPage> {
         ? 'Offline · waiting for connection'
         : remaining is int
         ? 'Shutdown countdown · ${remaining}s'
+        : armed && state['scheduled'] == true
+        ? 'Scheduled shutdown armed locally'
         : armed
         ? 'Monitoring · ${state['idle']}s idle'
         : 'Connected · monitoring off';
@@ -356,7 +345,7 @@ class _ControllerPageState extends State<ControllerPage> {
                               armed ? RemoteCommand.stop : RemoteCommand.start,
                             ),
                       child: Text(
-                        armed ? 'Stop monitoring' : 'Start monitoring',
+                        armed ? 'Stop monitoring' : 'Start idle monitoring',
                       ),
                     ),
                     TextButton(

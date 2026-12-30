@@ -30,13 +30,16 @@ void main() {
     );
   }
 
-  Future<void> openApp(WidgetTester tester) async {
+  Future<void> openApp(WidgetTester tester, {DateTime Function()? now}) async {
     tester.platformDispatcher.accessibilityFeaturesTestValue =
         const FakeAccessibilityFeatures(disableAnimations: true);
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     await tester.pumpWidget(
       MaterialApp(
-        home: HomePage(createStopwatch: tester.binding.clock.stopwatch),
+        home: HomePage(
+          createStopwatch: tester.binding.clock.stopwatch,
+          now: now ?? DateTime.now,
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -227,6 +230,147 @@ void main() {
       findsOneWidget,
     );
   });
+  testOnDesktop('stored clock schedule never automatically arms on startup', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      'shutdown_schedule_v1': 'daily:12:00',
+    });
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(desktop, (call) async {
+      calls.add(call.method);
+      return 0;
+    });
+    await openApp(tester);
+    expect(find.text('Arm schedule'), findsOneWidget);
+    await advance(tester, 15);
+    expect(calls, isEmpty);
+  });
+
+  testOnDesktop(
+    'schedule warns for ten seconds, then only requests mock power',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'shutdown_schedule_v1': '2027-1-2:12:00',
+      });
+      final initial = tester.binding.clock.now();
+      final base = DateTime(2027, 1, 2, 11, 59, 57);
+      DateTime now() =>
+          base.add(tester.binding.clock.now().difference(initial));
+      final requests = <int>[];
+      messenger.setMockMethodCallHandler(desktop, (call) async {
+        if (call.method == 'presentShutdownWarning') return null;
+        if (call.method == 'isShutdownWarningVisible') return true;
+        if (call.method == 'idleMilliseconds') {
+          return 60000 + now().difference(base).inMilliseconds;
+        }
+        expect(call.method, 'shutdownIfStillIdle');
+        requests.add(call.arguments as int);
+        return true;
+      });
+      await openApp(tester, now: now);
+      await tester.tap(find.text('Arm schedule'));
+      await tester.pump();
+      await advance(tester, 3);
+      expect(find.text('Shutting down in'), findsOneWidget);
+      expect(find.text('00:10'), findsOneWidget);
+      await advance(tester, 9);
+      expect(requests, isEmpty);
+      await advance(tester, 1);
+      expect(requests, hasLength(1));
+      expect(
+        find.text('The system accepted the shutdown request.'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testOnDesktop(
+    'scheduled warning cancels on activity and no later mock power',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'shutdown_schedule_v1': 'daily:12:00',
+      });
+      final initial = tester.binding.clock.now();
+      final base = DateTime(2027, 1, 2, 11, 59, 57);
+      DateTime now() =>
+          base.add(tester.binding.clock.now().difference(initial));
+      var lastInput = base.subtract(const Duration(minutes: 1));
+      messenger.setMockMethodCallHandler(desktop, (call) async {
+        if (call.method == 'presentShutdownWarning') return null;
+        if (call.method == 'isShutdownWarningVisible') return true;
+        if (call.method == 'idleMilliseconds') {
+          return now().difference(lastInput).inMilliseconds;
+        }
+        fail('No shutdown request allowed after local activity');
+      });
+      await openApp(tester, now: now);
+      await tester.tap(find.text('Arm schedule'));
+      await tester.pump();
+      await advance(tester, 3);
+      expect(find.text('Shutting down in'), findsOneWidget);
+      lastInput = now();
+      await advance(tester, 1);
+      expect(
+        find.text('Scheduled shutdown cancelled by local activity.'),
+        findsOneWidget,
+      );
+      await advance(tester, 12);
+      expect(find.text('Arm schedule'), findsOneWidget);
+    },
+  );
+
+  testOnDesktop(
+    'a changed local clock disarms the schedule without power request',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'shutdown_schedule_v1': 'daily:12:00',
+      });
+      final initial = tester.binding.clock.now();
+      final base = DateTime(2027, 1, 2, 11, 59, 57);
+      var shift = Duration.zero;
+      DateTime now() =>
+          base.add(tester.binding.clock.now().difference(initial)).add(shift);
+      messenger.setMockMethodCallHandler(desktop, (call) async {
+        expect(call.method, 'idleMilliseconds');
+        return 60000;
+      });
+      await openApp(tester, now: now);
+      await tester.tap(find.text('Arm schedule'));
+      await tester.pump();
+      shift = const Duration(hours: 1);
+      await advance(tester, 1);
+      expect(
+        find.textContaining('monitoring or local clock changed'),
+        findsOneWidget,
+      );
+      expect(find.text('Arm schedule'), findsOneWidget);
+    },
+  );
+
+  testOnDesktop('schedule editor saves and clears a local recurring rule', (
+    tester,
+  ) async {
+    final initial = tester.binding.clock.now();
+    final base = DateTime(2027, 1, 2, 11, 0);
+    DateTime now() => base.add(tester.binding.clock.now().difference(initial));
+    await openApp(tester, now: now);
+    await tester.tap(find.text('Set time'));
+    await tester.pumpAndSettle();
+    expect(find.text('Schedule shutdown'), findsOneWidget);
+    await tester.tap(find.text('Daily time'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Set schedule'));
+    await tester.pumpAndSettle();
+    expect(find.text('Arm schedule'), findsOneWidget);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('shutdown_schedule_v1'), 'daily:11:5');
+    await tester.tap(find.text('Clear'));
+    await tester.pumpAndSettle();
+    expect(find.text('Start monitoring'), findsOneWidget);
+    expect(prefs.containsKey('shutdown_schedule_v1'), isFalse);
+  });
+
   testWidgets(
     'macOS requests authorization before starting the idle timer',
     (tester) async {
