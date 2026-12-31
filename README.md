@@ -1,4 +1,8 @@
-# AutoShut
+# AutoShut by Vitharn — review candidate
+
+**Not a production release.** This review preserves the existing native desktop
+and Android controller workflow; browser control beyond same-machine settings
+is not enabled. No download should be promoted as a signed production release.
 
 AutoShut monitors keyboard and mouse inactivity and requests a normal system
 shutdown after a configurable idle period. Monitoring starts off at every
@@ -26,35 +30,55 @@ launch. Keep the app open while monitoring, or close it to stop.
 The optional browser preview simulates shutdown. It tracks activity within the
 preview page only.
 
+## Schedule a shutdown
+
+Select **Set time**, choose a one-time local calendar time or a daily time.
+Saving the rule does not arm it. Select **Arm schedule** on the desktop when
+you are ready. A ten-second warning appears at the eligible time; local input,
+Stop, switching away from the warning, clock/timezone changes, interrupted
+sampling or failure of the final native check cancels it. A daily rule needs
+deliberate re-arming; AutoShut never launches itself or wakes a sleeping machine.
+
 ## Control computers from Android
 
-1. Connect the phone and computers to the same private IPv4 network. Open
-   AutoShut on each computer, select **Remote**, and turn on **Allow LAN control**.
-2. Select **Copy pairing link** on the computer. Transfer the link privately
-   to your phone, then open **AutoShut Remote → Pair computer → Paste → Pair**.
-   Repeat for each computer you want the phone to control.
-3. The phone shows each saved computer under **This phone** and reconnects
-   to it when it appears on the network. Select a computer's action to start
-   or stop monitoring. For a direct shutdown, stop its monitoring first and
-   confirm **Shut down**. The desktop then shows a ten-second warning and
-   cancels the request if the session detects local activity.
+1. Connect your phone and computers to the same trusted private IPv4 network.
+   On each desktop open **Remote → Allow LAN control**.
+2. Select **Approve new controller**, give your controller a name, then use
+   its private pairing link. Transfer it privately to the intended phone.
+3. In **AutoShut Remote → Pair computer**, paste the link and select **Pair**.
+   The phone shows approved computers under **This phone**. Each desktop may
+   be controlled independently. Stop monitoring before requesting a direct
+   shutdown. The desktop shows a visible ten-second warning; local input or
+   loss of warning visibility cancels the request. No forced shutdown is used.
 
-Discovery uses UDP port 44719 and encrypted commands use TCP port 44720. Some
-guest Wi-Fi networks isolate devices, and a firewall can block either port.
-The link includes fallback addresses for networks that block discovery.
-Remote control is off each time the desktop app launches. Re-enabling it
-reuses existing pairings. Turn remote control off and select **Revoke previous
-pairing links** to remove access for all phones.
+The links are session-only, transferable bearer credentials, not proof of a
+particular hardware identity. Each approved controller has its own random
+ID and 256-bit key. Revoke its link on the desktop to remove that controller;
+revoking any controller cancels remote-origin monitoring/countdown. Other
+approved controllers remain valid. **Revoke previous pairing links**, disabling
+LAN control, or closing AutoShut removes all controller access. Re-pair when
+either app restarts; no new pairing credentials persist. Clear copied links
+from the clipboard once paired.
 
-A pairing link contains a 256-bit key. Share it only with a controller you
-trust. Discovery exposes a random device identifier. Device status and commands
-are authenticated and encrypted, and the desktop accepts each request challenge
-once and binds it to the requesting LAN address. Each LAN peer may hold at
-most 16 outstanding challenges, which expire after 12 seconds. The desktop
-uses your normal account permissions for power requests. Pairing credentials
-are stored in the app's local preferences; any copied pairing link must be
-treated as a password. Revocation currently resets all controllers together.
-Do not forward the LAN ports to the Internet.
+Discovery uses UDP 44719 and authenticated, encrypted commands use TCP 44720.
+Guest Wi-Fi isolation and firewalls can prevent discovery or commands. Only
+opaque random IDs are broadcast; links contain fallback LAN addresses. Each
+peer may hold at most 16 outstanding challenges, which expire after 12 seconds.
+Challenges are single-use and bound to the requesting address. **Never forward
+these ports to the Internet.** The desktop must have normal OS shutdown permission.
+
+## Configure from this computer's browser
+
+On a desktop choose **Local browser → Allow local browser**. This starts an
+ephemeral listener on 127.0.0.1 only; no LAN or public listener is created.
+Copy/open the displayed address in a browser on the same computer, enter the
+single-use two-minute code, then close the desktop pairing dialog. The browser
+can view status, save idle and schedule settings, and stop monitoring. It
+cannot start monitoring, arm a schedule, or request shutdown.
+A session expires after 15 idle minutes or one hour maximum, when disabled or
+when AutoShut closes; a new pairing code revokes the previous session. Browser
+reload loses its in-memory token. No remote browser/phone route is provided.
+The public website demonstration is simulation only.
 
 ## Build releases
 
@@ -98,10 +122,12 @@ To build the interactive browser preview, run
 `flutter build web --release --dart-define=AUTOSHUT_DEMO=true` and serve
 `build/web`.
 
-To validate shutdown on any supported desktop, use a test machine or VM.
-First confirm your saved limit survives restart, then check that mouse or
-keyboard activity clears the countdown. Re-arm in a session where shutdown
-is acceptable and allow the countdown to finish.
+For physical validation, use a spare computer or an expendable VM with no
+unsaved work. Confirm settings persist without arming, warnings are visibly
+present, keyboard/mouse activity and Stop cancel, minimized/hidden windows
+fail closed, and controller revocation works. Only allow a real power-off
+when the operator has explicitly approved that specific spare-machine test.
+See the readiness checklist for release gates.
 
 Made by Aadi.
 
@@ -109,3 +135,11 @@ Made by Aadi.
 
 See [PRODUCT_READINESS.md](PRODUCT_READINESS.md) for the current supported
 features, security boundaries, review checklist, and remaining launch gates.
+
+### Verified review and remaining release gates
+
+- [Phase 3 native matrix](https://github.com/Safacts/autoshut/actions/runs/52822814723), exact source `cd873883d252a5c64c074173984e70b130400616`: Windows installer and launch smoke, Linux bundle and launch smoke, macOS app bundle validation, Android APK build and mocked Flutter tests succeeded. These artifacts are historical review previews, not release-signed public downloads.
+- [Phase 4 trusted transport preflight](https://github.com/Safacts/autoshut/actions/runs/52934479218), exact source `d707b543016e62918f120412142b39b65ef9256e`: configuration-only transport tests and actual Chromium certificate/origin checks passed. The test's ephemeral TLS identity is not an end-user credential and the LAN HTTPS code remains unwired. The browser cannot start or arm monitoring or request power-off; no production change has been made.
+- Remaining: native physical/VM warning visibility, cancellation, permission, and install/upgrade validation; real Android pairing and revocation on a trusted private network under changing IP/firewall conditions; a trusted browser identity provisioning strategy and physical browser validation if remote browser control is pursued; independent authorized signing credentials, stable package identifiers, notarization (macOS), and release binary checksums. Do not test real shutdown on a normal workstation with unsaved work.
+
+A failed validation leaves monitoring/remote control disabled. Review evidence or web simulations do not substitute for those acceptance checks. This documentation branch makes no code, settings, installer, or deployment changes.
