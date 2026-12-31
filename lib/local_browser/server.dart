@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import '../remote/models.dart' show randomToken;
+import '../remote/models.dart' show isLanAddress, randomToken;
 import 'models.dart';
 import 'page.dart';
 
@@ -18,11 +18,51 @@ Future<LocalBrowserControl> openLocalBrowser(
   // Never use anyIPv4, a LAN interface, a public tunnel or port forwarding.
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final clock = Stopwatch()..start();
-  return _LocalBrowserServer(server, handler, elapsed ?? () => clock.elapsed);
+  return _LocalBrowserServer(
+    server, handler, elapsed ?? () => clock.elapsed,
+    Uri(scheme: 'http', host: '127.0.0.1', port: server.port),
+    (remote) => remote.isLoopback,
+  );
+}
+
+// Review-only transport preflight. It is not connected to the application UI.
+// A caller must provide a real trusted certificate covering the chosen IP and
+// exact allowed clients. There is no wildcard, public address, TLS bypass,
+// port forwarding, browser arming or shutdown route.
+Future<LocalBrowserControl> openTrustedLanBrowserReview(
+  LocalBrowserHandler handler, {
+  required InternetAddress selectedInterface,
+  required SecurityContext tls,
+  required Set<String> allowedClientAddresses,
+  Duration Function()? elapsed,
+}) async {
+  bool privateIPv4(String value) =>
+      isLanAddress(value) &&
+      !value.startsWith('127.') &&
+      !value.startsWith('169.254.');
+  final hosts = Set<String>.unmodifiable(allowedClientAddresses);
+  if (selectedInterface.type != InternetAddressType.IPv4 ||
+      !privateIPv4(selectedInterface.address) ||
+      hosts.isEmpty || hosts.length > 20 ||
+      hosts.any((value) => !privateIPv4(value))) {
+    throw ArgumentError('Select a private IPv4 interface and explicit private client addresses.');
+  }
+  final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+  if (!interfaces.any((item) => item.addresses.any(
+      (address) => address.address == selectedInterface.address))) {
+    throw ArgumentError('Interface is not assigned to this computer.');
+  }
+  final server = await HttpServer.bindSecure(selectedInterface, 0, tls);
+  final clock = Stopwatch()..start();
+  return _LocalBrowserServer(
+    server, handler, elapsed ?? () => clock.elapsed,
+    Uri(scheme: 'https', host: selectedInterface.address, port: server.port),
+    (remote) => hosts.contains(remote.address),
+  );
 }
 
 class _LocalBrowserServer implements LocalBrowserControl {
-  _LocalBrowserServer(this._server, this._handler, this._elapsed) {
+  _LocalBrowserServer(this._server, this._handler, this._elapsed, this.address, this._allowedRemote) {
     _server.idleTimeout = const Duration(seconds: 5);
     issuePairingCode();
     _server.listen(_receive);
@@ -31,6 +71,7 @@ class _LocalBrowserServer implements LocalBrowserControl {
   final HttpServer _server;
   final LocalBrowserHandler _handler;
   final Duration Function() _elapsed;
+  final bool Function(InternetAddress) _allowedRemote;
   String? _code;
   String? _token;
   Duration _pairExpires = Duration.zero;
@@ -40,7 +81,7 @@ class _LocalBrowserServer implements LocalBrowserControl {
   bool _closed = false, _handling = false;
 
   @override
-  Uri get address => Uri(scheme: 'http', host: '127.0.0.1', port: _server.port);
+  final Uri address;
 
   @override
   String? get pairingCode =>
@@ -117,8 +158,8 @@ class _LocalBrowserServer implements LocalBrowserControl {
       final remote = request.connectionInfo?.remoteAddress;
       final origin = request.headers.value('origin');
       final fetchSite = request.headers.value('sec-fetch-site');
-      if (_closed || remote == null || !remote.isLoopback ||
-          host != '127.0.0.1:${_server.port}' ||
+      if (_closed || remote == null || !_allowedRemote(remote) ||
+          host != '${address.host}:${address.port}' ||
           request.uri.hasQuery || request.uri.hasFragment ||
           (origin != null && origin != address.origin) ||
           (fetchSite != null && fetchSite != 'same-origin' && fetchSite != 'none')) {
