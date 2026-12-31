@@ -1,0 +1,15 @@
+// Run from a checkout with Node.js: node test/local_browser_ux_test.cjs
+// Tests actual embedded JS against synthetic DOM and network; no network/native APIs invoked.
+const assert=require('node:assert/strict'); const vm=require('node:vm');
+const source=require('node:fs').readFileSync(require('node:path').join(__dirname,'../lib/local_browser/page.dart'),'utf8');
+const html=source.split("const localBrowserHtml = '''")[1].split("''';")[0];
+const script=source.split("const localBrowserJs = r'''")[1].split("''';")[0];
+const els={};for(const m of html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)){els[m[2]]={tag:m[1],hidden:/\bhidden\b/.test(m[0]),value:'',listeners:{},disabled:false,focus(){this.focused=true},addEventListener(name,fn){this.listeners[name]=fn}}}
+let responses=[],calls=[];let state={armed:false,busy:false,idleLimit:30,schedule:null};let fail=false;
+const ctx={document:{getElementById:id=>els[id],querySelectorAll:()=>Object.values(els).filter(e=>['button','input','select'].includes(e.tag))},Date,Number,String,Error,AbortController,setTimeout,clearTimeout,fetch:async (path,opts)=>{const body=JSON.parse(opts.body);calls.push({path,body,opts});if(fail)throw Error('connection');if(path==='/pair')return {ok:true,json:async()=>({token:'fixture-token'})};if(responses.length){return responses.shift()};if(body.command==='stop')state={...state,armed:false};if(body.command==='setIdle')state={...state,idleLimit:body.value};return {ok:true,json:async()=>state}}};vm.createContext(ctx);vm.runInContext(script,ctx);
+(async()=>{let prevented=false;await els['pair-form'].listeners.submit({preventDefault(){prevented=true}});assert(prevented);assert.equal(calls.length,0);assert.match(els.message.textContent,/Enter the one-time/);
+els.code.value='test';await els['pair-form'].listeners.submit({preventDefault(){}});assert(!els.controls.hidden);assert(els['pair-panel'].hidden);assert.equal(els.code.value,'');assert.equal(calls[1].opts.headers.Authorization,'Bearer fixture-token');assert.equal(calls[1].opts.credentials,'omit');assert.ok(calls[1].opts.signal);
+assert.equal(els.stop.disabled,false);state={...state,armed:true,remaining:10};await els.refresh.listeners.click();assert.equal(els['save-idle'].disabled,true);assert.equal(els.idle.disabled,true);assert.equal(els.stop.disabled,false);assert.match(els.status.textContent,/Warning active/);await els.stop.listeners.click();assert.equal(calls.at(-1).body.command,'stop');assert.equal(els.idle.disabled,false);
+fail=true;await els.refresh.listeners.click();assert.match(els.message.textContent,/did not confirm/);assert.equal(els.refresh.disabled,false);fail=false;
+responses.push({ok:false,status:401,json:async()=>({error:'Pair again'})});await els.refresh.listeners.click();assert.equal(els.controls.hidden,true);assert.equal(els['pair-panel'].hidden,false);assert.equal(els.code.disabled,false);
+assert(calls.every(c=>c.path==='/pair'||['status','stop'].includes(c.body.command)));console.log('PASS: 7 browser UX regressions; synthetic requests only, no native methods or network');})().catch(e=>{console.error(e);process.exitCode=1});
