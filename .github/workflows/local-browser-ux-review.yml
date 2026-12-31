@@ -1,0 +1,46 @@
+name: AutoShut local browser UX smoke
+on:
+  push:
+    branches: [product-readiness-browser-ux-2026-12-31]
+    paths: ['.github/workflows/local-browser-ux-review.yml', 'lib/local_browser/page.dart']
+permissions:
+  contents: read
+jobs:
+  chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install isolated browser test dependencies
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/autoshut-browser" --no-save --ignore-scripts playwright@1.51.1
+          "$RUNNER_TEMP/autoshut-browser/node_modules/.bin/playwright" install chromium --with-deps
+      - name: Verify embedded page using intercepted synthetic responses
+        shell: bash
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/autoshut-browser/node_modules"
+          node <<'NODE'
+          const {chromium}=require('playwright'), assert=require('node:assert/strict'), fs=require('node:fs');
+          const source=fs.readFileSync('lib/local_browser/page.dart','utf8');
+          const get=(name,raw='')=>source.split('const '+name+' = '+raw+"'''")[1].split("''';")[0].replaceAll('\\n','\n');
+          const assets={html:get('localBrowserHtml'),css:get('localBrowserCss'),js:get('localBrowserJs','r')};
+          (async()=>{const browser=await chromium.launch({headless:true});try{
+          for(const [width,height,scheme] of [[320,700,'light'],[390,844,'dark'],[768,1024,'light'],[1280,800,'dark']]){
+          const ctx=await browser.newContext({viewport:{width,height},colorScheme:scheme,reducedMotion:'reduce'}); const page=await ctx.newPage();let calls=[],errors=[],state={armed:false,busy:false,idleLimit:30,schedule:null};
+          page.on('pageerror',e=>errors.push(String(e)));
+          await page.route('**/*',async route=>{const req=route.request(),url=new URL(req.url()),path=url.pathname;if(url.origin!=='http://127.0.0.1:43192')return route.abort();const headers={'cache-control':'no-store','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"};
+          if(req.method()==='GET'){const p=path==='/'?[assets.html,'text/html']:path==='/style.css'?[assets.css,'text/css']:path==='/app.js'?[assets.js,'text/javascript']:['','text/plain'];return route.fulfill({status:path==='/favicon.ico'?404:200,contentType:p[1],headers,body:p[0]});}
+          const body=req.postDataJSON();calls.push({path,body});
+          if(path==='/pair'){assert.equal(body.code,'fixture-code');return route.fulfill({status:200,contentType:'application/json',headers,body:JSON.stringify({token:'fixture-token'})});}
+          assert.equal(req.headers()['authorization'],'Bearer fixture-token');if(body.command==='stop')state={...state,armed:false,remaining:null};if(body.command==='setIdle')state={...state,idleLimit:body.value};return route.fulfill({status:200,contentType:'application/json',headers,body:JSON.stringify(state)});});
+          await page.goto('http://127.0.0.1:43192/');
+          const measure=async()=>page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth,buttons:[...document.querySelectorAll('button')].filter(b=>b.getClientRects().length).map(b=>({id:b.id,height:b.getBoundingClientRect().height,left:b.getBoundingClientRect().left,right:b.getBoundingClientRect().right}))}));
+          const validate=m=>{assert(m.scroll<=m.width,JSON.stringify(m));assert(m.buttons.every(b=>b.height>=44&&b.left>=0&&b.right<=width),JSON.stringify(m))};validate(await measure());
+          await page.keyboard.press('Tab');assert.equal(await page.evaluate(()=>document.activeElement.id),'code');await page.keyboard.press('Enter');await page.waitForFunction(()=>document.getElementById('message').textContent.includes('Enter the one-time'));assert.equal(calls.length,0);
+          await page.locator('#code').fill('fixture-code');await page.locator('#code').press('Enter');await page.locator('#controls').waitFor({state:'visible'});assert.equal(calls[0].path,'/pair');assert.equal(calls[1].body.command,'status');const m=await measure();validate(m);assert(await page.locator('#stop').isEnabled());
+          state={...state,armed:true,remaining:10};await page.locator('#refresh').click();await page.waitForFunction(()=>document.getElementById('status').textContent.includes('Warning active'));assert(await page.locator('#idle').isDisabled());assert(await page.locator('#stop').isEnabled());await page.locator('#stop').click();await page.waitForFunction(()=>document.getElementById('status').textContent==='Monitoring is off');assert(await page.locator('#idle').isEnabled());
+          await page.locator('#idle').fill('45');await page.locator('#save-idle').click();await page.waitForFunction(()=>document.getElementById('message').textContent.includes('Configuration saved'));assert.equal(calls.at(-1).body.value,45);
+          await page.locator('#kind').selectOption('daily');assert(await page.locator('#date').isHidden());assert(calls.every(c=>c.path==='/pair'||['status','stop','setIdle'].includes(c.body.command)));assert.deepEqual(errors,[]);console.log('PASS',width+'x'+height,scheme,JSON.stringify(m));await ctx.close();
+          }}finally{await browser.close();}})().catch(e=>{console.error(e);process.exitCode=1});
+          NODE
