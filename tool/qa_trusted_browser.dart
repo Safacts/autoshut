@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import '../lib/local_browser/models.dart';
-import '../lib/local_browser/server.dart';
+import 'package:autoshut/local_browser/models.dart';
+import 'package:autoshut/local_browser/server.dart';
 
 // Synthetic state only: never imports or calls any native power API.
 Future<void> main(List<String> args) async {
