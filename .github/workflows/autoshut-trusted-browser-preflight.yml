@@ -1,0 +1,98 @@
+name: AutoShut trusted transport preflight (QA only)
+on:
+  push:
+    branches: [qa/autoshut-local-browser-e2e-20261231]
+permissions:
+  contents: read
+jobs:
+  trusted-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test test/local_browser_test.dart test/local_browser_widget_test.dart
+      - name: Install a browser test environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3-tools
+          python -m venv /tmp/autoshut-browser-venv
+          /tmp/autoshut-browser-venv/bin/pip install playwright==1.51.0
+          /tmp/autoshut-browser-venv/bin/playwright install --with-deps chromium
+      - name: Verify actual HTTPS trust and configuration-only origin
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'kill "${pid:-0}" 2>/dev/null || true; rm -rf "$d"' EXIT
+          ip=$(hostname -I | awk '{print $1}')
+          export QA_DIR="$d"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$d/root.key" -out "$d/root.pem" -subj '/CN=AutoShut isolated QA root' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$d/leaf.key" -out "$d/leaf.csr" -subj "/CN=$ip" >/dev/null 2>&1
+          printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:%s\n' "$ip" > "$d/ext"
+          openssl x509 -req -in "$d/leaf.csr" -CA "$d/root.pem" -CAkey "$d/root.key" -CAcreateserial -out "$d/leaf.pem" -days 1 -sha256 -extfile "$d/ext" >/dev/null 2>&1
+          cat "$d/leaf.pem" "$d/root.pem" > "$d/chain.pem"
+          dart tool/qa_trusted_browser.dart "$ip" "$d/chain.pem" "$d/leaf.key" "$d/state.json" > "$d/server.log" 2>&1 &
+          pid=$!
+          for i in $(seq 1 30); do
+            if [ -s "$d/state.json" ]; then break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then cat "$d/server.log"; exit 1; fi
+            sleep 1
+          done
+          test -s "$d/state.json"
+          url=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$d/state.json")
+          if curl --noproxy '*' --max-time 5 --silent --fail "$url" >/dev/null; then
+            echo 'Unexpected acceptance of an untrusted certificate'; exit 1
+          fi
+          curl --noproxy '*' --max-time 5 --silent --fail --cacert "$d/root.pem" "$url/" | grep -Fq 'cannot arm monitoring or shut down'
+          test "$(curl --noproxy '*' --max-time 5 --silent --cacert "$d/root.pem" -o /dev/null -w '%{http_code}' -H 'Host: wrong.example' "$url/")" = 403
+          test "$(curl --noproxy '*' --max-time 5 --silent --cacert "$d/root.pem" -o /dev/null -w '%{http_code}' -H 'Origin: https://wrong.example' -H 'Content-Type: application/json' -d '{"code":"wrong"}' "$url/pair")" = 403
+          mkdir -p "$HOME/.pki/nssdb"
+          if [ ! -f "$HOME/.pki/nssdb/cert9.db" ]; then
+            certutil -N -d "sql:$HOME/.pki/nssdb" --empty-password
+          fi
+          certutil -A -d "sql:$HOME/.pki/nssdb" -n 'AutoShut ephemeral QA root' -t 'C,,' -i "$d/root.pem"
+          /tmp/autoshut-browser-venv/bin/python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright, expect
+          fixture = json.loads((Path(os.environ['QA_DIR'])/'state.json').read_text())
+          with sync_playwright() as p:
+              browser = p.chromium.launch(args=['--no-proxy-server'])
+              page = browser.new_page(ignore_https_errors=False, viewport={'width':390,'height':844})
+              page.goto(fixture['url']+'/', wait_until='networkidle')
+              assert page.evaluate('window.isSecureContext') is True
+              expect(page.get_by_role('heading', name='Pair this browser')).to_be_visible()
+              page.locator('#code').fill(fixture['code'])
+              page.get_by_role('button', name='Pair browser').click()
+              expect(page.get_by_text('Paired with this computer.')).to_be_visible()
+              expect(page.get_by_text('Monitoring is off')).to_be_visible()
+              page.locator('#idle').fill('15')
+              page.get_by_role('button', name='Save idle limit').click()
+              expect(page.get_by_text('Configuration saved. Arm only from the desktop.')).to_be_visible()
+              expect(page.locator('#idle')).to_have_value('15')
+              page.locator('#kind').select_option('daily')
+              page.locator('#time').fill('10:30')
+              page.get_by_role('button', name='Save schedule').click()
+              expect(page.get_by_text('Configuration saved. Arm only from the desktop.')).to_be_visible()
+              expect(page.locator('#time')).to_have_value('10:30')
+              page.get_by_role('button', name='Clear schedule').click()
+              expect(page.locator('#time')).to_have_value('')
+              expect(page.get_by_role('button', name='Stop monitoring')).to_be_disabled()
+              assert page.get_by_role('button', name='Start monitoring').count() == 0
+              assert page.get_by_role('button', name='Shut down').count() == 0
+              assert page.evaluate("""async () => (await fetch('/pair', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:'wrong'})})).status""") == 403
+              assert page.evaluate("""async () => (await fetch('/command', {method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({command:'shutdown'})})).status""") == 400
+              page.reload(wait_until='networkidle')
+              expect(page.get_by_role('heading', name='Pair this browser')).to_be_visible()
+              browser.close()
+          print('PASS: normal browser HTTPS validation, secure context, pairing, config save/clear, no shutdown route, reload revokes in-memory access')
+          PY
+          certutil -D -d "sql:$HOME/.pki/nssdb" -n 'AutoShut ephemeral QA root'
+          echo 'PASS: untrusted cert rejected, trusted cert accepted, Host/origin rejected'
