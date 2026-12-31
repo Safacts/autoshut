@@ -2,7 +2,7 @@
 
 Scope: `Safacts/autoshut`, baseline commit `3029a33449ce6d0382821a1b80b4f97e467aef2c` (12 Dec 2026), Flutter 3.38.9, app 1.2.0+4. The source main branch is preserved. This review does not release installers or perform a real shutdown.
 
-## Existing functionality
+## Baseline functionality (before review changes)
 
 | Scenario | Implementation | Evidence and limitation |
 | --- | --- | --- |
@@ -54,4 +54,28 @@ Security boundaries: strict loopback and exact Host/origin validation, same-orig
 
 **Trusted remote browser/phone architecture (not implemented):** keep a separate opt-in listener and never forward ports or proxy power commands through a public backend. Either provision the desktop with a mutually trusted HTTPS certificate and verify its identity on the paired browser, or use an authenticated direct WebRTC DataChannel from a trusted HTTPS static page with out-of-band QR pairing and comparison of ephemeral fingerprints. The desktop owner explicitly approves each named controller, credentials are session-bound and independently revocable, challenge/nonce replay protection and strict allowed origins are mandatory, and local visibility plus physical input cancellation and the final OS permission/idle recheck remain the only route to a power action. Do not instruct people to bypass certificate warnings or rely on plaintext LAN HTTP. Validate iOS/Android browser private-network permissions, selected-network binding, hotspot/client isolation, TLS trust, pairing/revocation/replay/malicious origins, and the full warning on spare devices before any remote browser launch. The public website remains a product demonstration, not an internet power-control service.
 
-The prior Phase 2 exact native run passed Windows/Linux/Android; macOS was cancelled twice before any steps by the runner. No further retries of that superseded run. A new full matrix can verify this distinct source revision; physical OS permission and local browser checks still remain required before commercial release. Tests use synthetic state, mocked native method channels and loopback only. No real shutdown or public deployment.
+The earlier Phase 2 run is superseded. The complete Phase 3 native matrix is verified below. Physical OS permissions and live network checks remain required before commercial release. Tests use synthetic state, mocked native method channels and loopback only. No real shutdown or public deployment.
+
+
+## Verified Phase 3 build evidence — 31 December 2026
+
+The exact review code commit is [`cd873883d252a5c64c074173984e70b130400616`](https://github.com/Safacts/autoshut/commit/cd873883d252a5c64c074173984e70b130400616). [GitHub Actions run 52822814723](https://github.com/Safacts/autoshut/actions/runs/52822814723) completed with all four jobs successful. Windows installation/launch smoke test, Linux bundle smoke test, macOS bundle verification, Android APK build, and each platform's Flutter tests completed successfully. The available artifacts were generated from that exact SHA, unexpired at review, and expire 30 March 2027. These SHA-256 digests identify GitHub artifact **archives**, not inner installer/APK files; they are not independent binary signatures. No download, execution or actual shutdown was performed during this review.
+
+| Preview artifact | Archive bytes | Verified archive SHA-256 (GitHub reported) |
+| --- | ---: | --- |
+| [Windows installer](https://github.com/Safacts/autoshut/actions/runs/52822814723/artifacts/18271610763) | 10,305,030 | `ef51906c48720a4a18f69bcc5b9fd81dc06b79e381209b3a748ed92768817292` |
+| [Linux x64](https://github.com/Safacts/autoshut/actions/runs/52822814723/artifacts/18270509422) | 15,471,870 | `482249b5d22f86e4d95d5aeb1d5d802642276008892b309e2a4c4cf24111e889` |
+| [macOS app](https://github.com/Safacts/autoshut/actions/runs/52822814723/artifacts/18270333204) | 17,315,162 | `206bbafbcbb8ee7629fd68eb59eacbb347d974278f0854fe81115f38d1aedcc8` |
+| [Android controller preview](https://github.com/Safacts/autoshut/actions/runs/52822814723/artifacts/18270482953) | 23,038,034 | `e19e50e46067a8d59269427c4f412d696979794153aee8dffca387bfe1433aaf` |
+
+## Physical acceptance checklist (not yet executed)
+
+Use an expendable VM or spare desktop, a trusted private network, a phone, no unsaved work and explicit operator consent before any real power-off. Stop after each failure; do not distribute as production if the warning/cancellation gate fails.
+
+- [ ] Each desktop: install/start without automatic monitoring; idle limit and schedule settings persist but remain disarmed on restart. Cancel by keyboard, pointer, local Stop, window hiding/focus loss, suspend or clock change as appropriate; denied OS permissions fail safely.
+- [ ] Each desktop: deliberately allow one approved warning expiry on the spare device; verify normal OS power-off (not forced) and no unexpected rearming after restart.
+- [ ] Android: approve controllers A and B separately; pair with a private link, test status, remote stop/remote start and a locally visible direct-shutdown warning. Cancel the warning locally. Revoke A and verify A fails while B still works, then disable LAN control and verify both lose access. Re-pair after app restart; test guest isolation, firewall denied, hotspot and changing desktop IP.
+- [ ] Desktop local browser: opt in, same-machine pair, view/save settings, stop monitoring; verify no start/arm/power route, no remote listener, rejected wrong origin/token and expired/revoked sessions, and reload requires fresh pairing. Never expose loopback port via forwarding or proxy.
+- [ ] Distribution: release signing where supported, notarization for macOS, independent Android production signing, device-level install/upgrade verification, published inner-file checksums, accessibility and download documentation. Keep preview links private and remove unsupported marketing claims.
+
+A separate authenticated remote-browser controller remains a design gate. It must preserve opt-in, per-controller revocation, local warning/input cancellation and endpoint identity validation; no public relay of power commands or certificate-warning bypass.
