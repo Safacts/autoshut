@@ -77,3 +77,30 @@ Exact source `cd873883d252a5c64c074173984e70b130400616`, [native CI run 52822814
 | 18270482953 | AutoShut-Android-controller-preview | e19e50e46067a8d59269427c4f412d696979794153aee8dffca387bfe1433aaf |
 
 Release gate: stabilize unique app identifier; dedicate signing credentials and approved secret storage to AutoShut (never reuse Relay credentials); sign Windows installer and binaries, sign/notarize macOS with authorized Developer ID, sign Android with an independent protected key; publish individual file SHA-256 values and verify clean install/update and warning cancellation on a spare device. Do not promise signed downloads before those steps pass. No paid certificate, license or account purchase is authorized by this review.
+
+
+## January 1, 2027: independent downloaded artifact integrity check
+
+All four Phase 3 GitHub Actions artifacts (run 52822814723) were downloaded using the authenticated repository connector. Every outer ZIP matched its documented SHA-256 and passed ZIP integrity testing. The Linux tar archive was inspected in memory and contained x86-64 ELF application and libraries with no absolute or parent-traversal member paths. The nested macOS archive passed integrity checks with no such paths. These checks did not install or execute any binary.
+
+| Contained artifact (review only) | Bytes | SHA-256 |
+| --- | ---: | --- |
+| AutoShutInstaller.exe | 10,854,986 | d6169a56ff649dc040d82b1d9dfbdfe2589a82fbfed28d6e8f5893774b14b98d |
+| AutoShut-linux-x64.tar.gz | 15,579,234 | c0ceb05cc1e691dfe6f2958f10a661d8b0f6901441ebf31ebce31f6d565f5e6c |
+| AutoShut-macos.zip | 17,343,786 | eea9e0a03362767ed0c4d4f58c4a8da21c8bef4f8e25a91d6a8ba5a392b7221a |
+| app-release.apk | 48,899,301 | c4dd79a9b51153670c66bf1c4f4cc032a86e64bb090478ec73dfbacbe5f9fedb |
+
+**Concrete production blockers:** the Windows installer PE certificate table is empty; the APK v2 signing block contains an Android Debug identity (certificate SHA-256 d8334db4b79bd2a5d0a1b5aa3e4f2047b58c33792b195e75ae8adddf6bc627f5). Native Android libraries exist for arm64-v8a, armeabi-v7a and x86_64; these are packaged architectures, not a physical-device compatibility guarantee. The macOS bundle ID is currently com.example.autoshut, version 1.2.0; it includes local code-signature resources, which are not proof of Developer ID trust or notarization. The inspection did not cryptographically validate APK signatures or notarization. Do not describe these artifacts as permanent production downloads.
+
+### Physical acceptance run card
+
+Use expendable VMs or spare devices only, with no unsaved work; keep the power-off executor blocked or test in a non-destructive harness until separate authorization for a specific physical shutdown exists. Record device/OS, package hash, actual observations and PASS/FAIL for each case.
+
+- Fresh launch is not armed, saved settings persist and schedule does not auto-arm after restart.
+- Arm monitoring with a short idle limit; the foreground warning is observable, and actual input, Stop, switching away and closing the application cancel it. On compositor refusal the app cancels rather than proceeds.
+- A scheduled warning cancels for suspension/resume or clock/timezone changes. Re-arming is deliberate. Do not use production clocks for testing.
+- Pair two independently approved controllers on a trusted private network. Revoke the first, verify its command is rejected and any associated remote countdown is cancelled; confirm the other remains independently authorized. Repeat with changed IP and firewall blocking on a dedicated test network.
+- Verify local browser configuration is loopback-only, credentials expire and revocation works. A browser never arms or requests power-off. Do not expose public ports or override certificate validation.
+- Rebuild with unique final package identifiers and independently protected permanent signing identities; verify clean install, upgrade and artifact hash on each platform. Verify actual OS trust and notarization where applicable before public downloads.
+
+No code, live service, signing key, or production setting was changed by this evidence update.
